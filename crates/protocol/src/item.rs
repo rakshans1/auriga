@@ -295,7 +295,8 @@ pub struct Usage {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RateLimit {
-    pub status: RateLimitStatus,
+    /// The worst status across windows. (Not `status`: that is the item's own field.)
+    pub limit_status: RateLimitStatus,
     #[serde(default)]
     pub windows: Vec<RateWindow>,
 }

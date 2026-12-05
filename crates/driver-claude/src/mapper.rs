@@ -272,7 +272,7 @@ impl Mapper {
             return;
         };
         let rl = rate_limit(info);
-        if rl.status == RateLimitStatus::Rejected {
+        if rl.limit_status == RateLimitStatus::Rejected {
             self.last_rejection = Some(rl.clone());
         }
         let id = str_at(m, "uuid")
@@ -785,7 +785,7 @@ fn rate_limit(info: &Value) -> RateLimit {
         });
     }
     RateLimit {
-        status: status(str_at(info, "status")),
+        limit_status: status(str_at(info, "status")),
         windows,
     }
 }

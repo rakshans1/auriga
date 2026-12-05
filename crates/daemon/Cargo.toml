@@ -1,0 +1,30 @@
+[package]
+name = "auriga-daemon"
+description = "aurigad: auriga's JSON-RPC 2.0 daemon over a Unix socket and stdio, plus its client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "auriga_daemon"
+
+[[bin]]
+name = "aurigad"
+path = "src/bin/aurigad.rs"
+
+[dependencies]
+auriga-core.workspace = true
+auriga-driver-claude.workspace = true
+auriga-protocol.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -267,9 +267,7 @@ impl SessionManager {
         inner.emit(
             &info.id,
             None,
-            EventBody::SessionCreated {
-                session: info.clone(),
-            },
+            EventBody::SessionCreated { info: info.clone() },
         );
         let turn = match p.input {
             Some(input) => Some(self.start_turn(&info.id, input).await?.turn),

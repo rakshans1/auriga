@@ -1,0 +1,154 @@
+//! The JSON-RPC surface with two clients on one socket.
+
+use auriga_core::{ManagerConfig, SessionManager};
+use auriga_daemon::client::{Client, ClientError};
+use auriga_daemon::server::{Server, bind};
+use auriga_driver_claude::ClaudeDriver;
+use auriga_protocol::rpc::*;
+use auriga_protocol::*;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<EventNotification>) -> Event {
+    let e = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("timed out")
+        .expect("closed")
+        .event;
+    e
+}
+
+#[tokio::test]
+async fn two_clients_share_sessions_and_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ManagerConfig::new(dir.path().join("data"));
+    cfg.path = Some("/nonexistent".into());
+    cfg.base_env = Some(vec![]);
+    let mgr = SessionManager::start(
+        cfg,
+        vec![Arc::new(ClaudeDriver::with_bin("/nonexistent/claude"))],
+    )
+    .await
+    .unwrap();
+    let sock = dir.path().join("s/aurigad.sock");
+    let listener = bind(&sock).await.unwrap();
+    let server = Server::new(mgr, Some(sock.clone()), dir.path().into());
+    let s2 = server.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, w) = stream.into_split();
+            tokio::spawn(s2.clone().connection(r, w));
+        }
+    });
+    // A second bind on a live socket is refused.
+    assert!(bind(&sock).await.is_err());
+
+    let mut a = Client::connect(&sock).await.unwrap();
+    let mut a_events = a.take_events();
+    let status: DaemonStatus = a.call("daemon.status", json!(null)).await.unwrap();
+    assert_eq!(status.protocol, PROTOCOL_VERSION);
+
+    let created: SessionCreateResult = a
+        .call("session.create", json!({"provider": "claude", "cwd": dir.path(), "policy": {"mode": "ask"}, "labels": {"consumer": "test"}}))
+        .await
+        .unwrap();
+    let id = created.session.id.clone();
+    assert_eq!(created.session.state, SessionState::Idle);
+
+    let sub: SubscribeResult = a
+        .call(
+            "events.subscribe",
+            json!({"filter": {"sessions": [id]}, "after_cursor": 0}),
+        )
+        .await
+        .unwrap();
+    let first = next_event(&mut a_events).await;
+    assert!(matches!(first.body, EventBody::SessionCreated { .. }));
+    assert!(sub.cursor >= first.cursor);
+
+    // The CLI is missing: the turn fails with not_installed, visible to subscribers.
+    let turn: TurnStartResult = a
+        .call(
+            "turn.start",
+            json!({"session": id, "input": {"text": "hi"}}),
+        )
+        .await
+        .unwrap();
+    let mut failure = None;
+    while failure.is_none() {
+        let e = next_event(&mut a_events).await;
+        if let EventBody::TurnTerminal { failure: f, .. } = e.body {
+            assert_eq!(e.turn.as_ref(), Some(&turn.turn));
+            failure = f;
+        }
+    }
+    assert_eq!(failure.unwrap().class, FailureClass::NotInstalled);
+
+    // A second client replays the whole session from cursor 0, in seq order.
+    let mut b = Client::connect(&sock).await.unwrap();
+    let mut b_events = b.take_events();
+    let _: SubscribeResult = b
+        .call(
+            "events.subscribe",
+            json!({"filter": {"sessions": [id]}, "after_cursor": 0}),
+        )
+        .await
+        .unwrap();
+    let mut seqs = vec![];
+    loop {
+        let e = next_event(&mut b_events).await;
+        seqs.push(e.seq);
+        if matches!(
+            e.body,
+            EventBody::SessionState {
+                state: SessionState::Idle,
+                ..
+            }
+        ) {
+            break;
+        }
+    }
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+
+    let list: SessionListResult = b
+        .call("session.list", json!({"labels": {"consumer": "test"}}))
+        .await
+        .unwrap();
+    assert_eq!(list.sessions.len(), 1);
+    assert_eq!(list.sessions[0].turns, 1);
+
+    let read: EventsReadResult = b
+        .call(
+            "events.read",
+            json!({"session": id, "after_seq": 1, "limit": 2}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.events.len(), 2);
+    assert!(read.more);
+
+    let stale = b
+        .call::<_, RespondResult>(
+            "request.respond",
+            json!({"request_id": "req_x", "decision": {"kind": "allow"}}),
+        )
+        .await;
+    match stale {
+        Err(ClientError::Rpc(e)) => {
+            assert_eq!((e.code, e.reason()), (code::NOT_FOUND, Some("not_found")))
+        }
+        other => panic!("{other:?}"),
+    }
+    match b.call_value("nope", json!({})).await {
+        Err(ClientError::Rpc(e)) => assert_eq!(e.code, code::METHOD_NOT_FOUND),
+        other => panic!("{other:?}"),
+    }
+    match b.call_value("turn.start", json!({"session": 3})).await {
+        Err(ClientError::Rpc(e)) => assert_eq!(e.code, code::INVALID_PARAMS),
+        other => panic!("{other:?}"),
+    }
+    let st: DaemonStatus = b.call("daemon.status", json!(null)).await.unwrap();
+    assert_eq!(st.clients, 2);
+}

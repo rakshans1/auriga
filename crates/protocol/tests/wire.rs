@@ -106,3 +106,59 @@ fn policy_defaults() {
         "needs_you"
     );
 }
+
+#[test]
+fn flattened_fields_never_collide() {
+    let info = SessionInfo {
+        id: "ses_1".into(),
+        provider: "claude".into(),
+        account: "default".into(),
+        native_id: None,
+        cwd: "/w".into(),
+        model: None,
+        effort: None,
+        policy: Policy::default(),
+        labels: Default::default(),
+        state: SessionState::Idle,
+        limited: None,
+        title: None,
+        created_at: "t".into(),
+        updated_at: "t".into(),
+        turns: 0,
+        pending_requests: 0,
+        live: false,
+        last_cursor: 0,
+    };
+    let ev = Event {
+        cursor: 1,
+        session: "ses_1".into(),
+        seq: 1,
+        turn: None,
+        at: "t".into(),
+        body: EventBody::SessionCreated { info },
+    };
+    let j = roundtrip(&ev);
+    assert_eq!(j["session"], "ses_1");
+    let rl = Item::new(
+        "rl_1",
+        ItemStatus::Completed,
+        ItemBody::RateLimit(RateLimit {
+            limit_status: RateLimitStatus::Rejected,
+            windows: vec![RateWindow {
+                window: "five_hour".into(),
+                status: RateLimitStatus::Rejected,
+                used_percent: Some(100.0),
+                reset_at: None,
+            }],
+        }),
+    );
+    let j = roundtrip(&rl);
+    assert_eq!(j["status"], "completed");
+    assert_eq!(j["limit_status"], "rejected");
+    // Missing policy means ask with network on.
+    assert!(Policy::default().network);
+    assert_eq!(
+        serde_json::to_value(Policy::default()).unwrap(),
+        json!({"mode": "ask"})
+    );
+}

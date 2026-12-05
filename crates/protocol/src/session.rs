@@ -103,7 +103,7 @@ fn is_false(b: &bool) -> bool {
 }
 
 /// Per-session approval policy.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Policy {
     #[serde(default)]
     pub mode: PolicyMode,
@@ -123,6 +123,18 @@ pub struct Policy {
     pub allow_api_keys: bool,
 }
 
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            mode: PolicyMode::Ask,
+            allow_dirs: Vec::new(),
+            network: true,
+            always_ask: Vec::new(),
+            allow_api_keys: false,
+        }
+    }
+}
+
 impl Policy {
     pub fn ask() -> Self {
         Self::with_mode(PolicyMode::Ask)
@@ -131,7 +143,6 @@ impl Policy {
     pub fn with_mode(mode: PolicyMode) -> Self {
         Self {
             mode,
-            network: true,
             ..Self::default()
         }
     }
