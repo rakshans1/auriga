@@ -11,12 +11,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 async fn next_event(rx: &mut tokio::sync::mpsc::UnboundedReceiver<EventNotification>) -> Event {
-    let e = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+    tokio::time::timeout(Duration::from_secs(10), rx.recv())
         .await
         .expect("timed out")
         .expect("closed")
-        .event;
-    e
+        .event
 }
 
 #[tokio::test]

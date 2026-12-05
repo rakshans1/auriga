@@ -70,6 +70,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "auriga-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "auriga-daemon",
+ "auriga-protocol",
+ "clap",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "auriga-core"
 version = "0.1.0"
 dependencies = [

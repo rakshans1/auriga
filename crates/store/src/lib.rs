@@ -202,11 +202,10 @@ impl Store {
 
     pub fn get_session(&self, id: &SessionId) -> Result<Option<SessionInfo>> {
         let sql = format!("{SESSION_SELECT} WHERE s.id = ?1");
-        Ok(self
-            .conn
+        self.conn
             .query_row(&sql, params![id.as_str()], session_from_row)
             .optional()?
-            .transpose()?)
+            .transpose()
     }
 
     pub fn list_sessions(&self, f: &SessionListParams) -> Result<Vec<SessionInfo>> {
@@ -475,7 +474,7 @@ impl Store {
     }
 
     pub fn get_request(&self, id: &RequestId) -> Result<Option<StoredRequest>> {
-        Ok(self
+        self
             .conn
             .query_row(
                 "SELECT body, session_id, turn_id, native_key, generation FROM requests WHERE id = ?1",
@@ -483,7 +482,7 @@ impl Store {
                 request_from_row,
             )
             .optional()?
-            .transpose()?)
+            .transpose()
     }
 
     /// Record the final state of a request (answered or cancelled).

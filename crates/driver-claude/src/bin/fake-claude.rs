@@ -129,11 +129,9 @@ impl Fake {
                 Some("control_response") if m["response"]["request_id"] == json!(rid) => {
                     return Some(m["response"]["response"].clone());
                 }
-                Some("control_request") => {
-                    if self.control(&m) {
-                        out(json!({"type":"control_cancel_request","request_id":rid}));
-                        return None;
-                    }
+                Some("control_request") if self.control(&m) => {
+                    out(json!({"type":"control_cancel_request","request_id":rid}));
+                    return None;
                 }
                 _ => {}
             }
@@ -208,19 +206,17 @@ impl Fake {
                 );
                 match self.next(Some(Duration::from_millis(25))) {
                     None => return,
-                    Some(m) if m["type"] == "control_request" => {
-                        if self.control(&m) {
-                            out(
-                                json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"session_id":s}),
-                            );
-                            self.result(
-                                uuid,
-                                false,
-                                "aborted_streaming",
-                                "[ede_diagnostic] result_type=user",
-                            );
-                            return;
-                        }
+                    Some(m) if m["type"] == "control_request" && self.control(&m) => {
+                        out(
+                            json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"session_id":s}),
+                        );
+                        self.result(
+                            uuid,
+                            false,
+                            "aborted_streaming",
+                            "[ede_diagnostic] result_type=user",
+                        );
+                        return;
                     }
                     _ => {}
                 }
@@ -235,6 +231,10 @@ impl Fake {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("0.0.0-fake (Claude Code)");
+        return;
+    }
     let resume = args
         .iter()
         .position(|a| a == "--resume")

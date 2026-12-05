@@ -317,6 +317,24 @@ impl Mapper {
         if self.awaiting.is_empty() || status != TurnStatus::Completed {
             self.awaiting.clear();
             self.last_rejection = None;
+            // Text cut off by an interrupt never gets its block stop.
+            let open_status = if status == TurnStatus::Completed {
+                ItemStatus::Completed
+            } else {
+                ItemStatus::Cancelled
+            };
+            let mut open: Vec<OpenBlock> = self.blocks.drain().map(|(_, b)| b).collect();
+            open.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+            for b in open {
+                let body = if b.reasoning {
+                    ItemBody::Reasoning { text: b.text }
+                } else {
+                    ItemBody::Message { text: b.text }
+                };
+                let mut item = Item::new(b.item_id, open_status, body);
+                item.parent = b.parent;
+                out.push(DriverEvent::ItemCompleted(item));
+            }
             // Tool uses left open by an interrupt never get a result.
             for (_, t) in self.tools.drain() {
                 let mut item = t.item;
