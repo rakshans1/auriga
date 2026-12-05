@@ -1,0 +1,19 @@
+[package]
+name = "auriga-store"
+description = "auriga's SQLite store: sessions, turns, the append-only event log, requests, accounts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auriga-protocol.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,715 @@
+//! SQLite store (WAL): sessions, turns, the append-only event log, requests, accounts.
+//!
+//! Synchronous and small; callers serialise access (one connection behind a mutex).
+//! `events` is the normalised stream exactly as clients receive it: `seq` is per session and
+//! gap-free, `cursor` is the global rowid and strictly increasing.
+
+use auriga_protocol::rpc::{Account, SessionListParams};
+use auriga_protocol::*;
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::Path;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("json: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("not found: {0}")]
+    NotFound(String),
+}
+
+pub type Result<T> = std::result::Result<T, StoreError>;
+
+const SCHEMA_VERSION: i64 = 1;
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    account TEXT NOT NULL,
+    native_id TEXT,
+    cwd TEXT NOT NULL,
+    model TEXT,
+    effort TEXT,
+    policy TEXT NOT NULL,
+    labels TEXT NOT NULL,
+    state TEXT NOT NULL,
+    limited TEXT,
+    title TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS turns (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id),
+    input TEXT NOT NULL,
+    status TEXT NOT NULL,
+    failure TEXT,
+    created_at TEXT NOT NULL,
+    ended_at TEXT
+);
+CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id);
+CREATE TABLE IF NOT EXISTS events (
+    cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    turn_id TEXT,
+    type TEXT NOT NULL,
+    item_kind TEXT,
+    at TEXT NOT NULL,
+    body TEXT NOT NULL,
+    UNIQUE(session_id, seq)
+);
+CREATE INDEX IF NOT EXISTS events_kind ON events(item_kind) WHERE item_kind IS NOT NULL;
+CREATE TABLE IF NOT EXISTS requests (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    turn_id TEXT,
+    native_key TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    state TEXT NOT NULL,
+    answered_by TEXT,
+    opened_at TEXT NOT NULL,
+    answered_at TEXT
+);
+CREATE INDEX IF NOT EXISTS requests_session ON requests(session_id, state);
+CREATE TABLE IF NOT EXISTS accounts (
+    provider TEXT NOT NULL,
+    id TEXT NOT NULL,
+    dir TEXT NOT NULL,
+    PRIMARY KEY (provider, id)
+);
+"#;
+
+/// A request row: the protocol request plus what the runtime needs to route an answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredRequest {
+    pub request: Request,
+    pub session: SessionId,
+    pub turn: Option<TurnId>,
+    /// The provider's own id for the request (Claude's control request_id).
+    pub native_key: String,
+    /// The CLI process generation the request belongs to; a request from an older process is stale.
+    pub generation: u64,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open (or create) the store at `path`. The directory is created 0700, the file 0600.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+            set_mode(dir, 0o700)?;
+        }
+        let conn = Connection::open(path)?;
+        set_mode(path, 0o600)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(SCHEMA)?;
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?1)",
+            params![SCHEMA_VERSION.to_string()],
+        )?;
+        Ok(Self { conn })
+    }
+
+    // ---- sessions ----
+
+    pub fn insert_session(&self, s: &SessionInfo) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sessions (id, provider, account, native_id, cwd, model, effort, policy, labels, state, limited, title, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                s.id.as_str(),
+                s.provider.as_str(),
+                s.account.as_str(),
+                s.native_id,
+                s.cwd,
+                s.model,
+                s.effort,
+                serde_json::to_string(&s.policy)?,
+                serde_json::to_string(&s.labels)?,
+                s.state.as_str(),
+                s.limited.as_ref().map(serde_json::to_string).transpose()?,
+                s.title,
+                s.created_at,
+                s.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_session_state(
+        &self,
+        id: &SessionId,
+        state: SessionState,
+        limited: Option<&Limited>,
+        at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET state = ?2, limited = ?3, updated_at = ?4 WHERE id = ?1",
+            params![
+                id.as_str(),
+                state.as_str(),
+                limited.map(serde_json::to_string).transpose()?,
+                at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_native(&self, id: &SessionId, native_id: &str, model: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET native_id = ?2, model = COALESCE(?3, model) WHERE id = ?1",
+            params![id.as_str(), native_id, model],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_native(&self, id: &SessionId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET native_id = NULL WHERE id = ?1",
+            params![id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_title_if_empty(&self, id: &SessionId, title: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET title = ?2 WHERE id = ?1 AND title IS NULL",
+            params![id.as_str(), title],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_session(&self, id: &SessionId) -> Result<Option<SessionInfo>> {
+        let sql = format!("{SESSION_SELECT} WHERE s.id = ?1");
+        Ok(self
+            .conn
+            .query_row(&sql, params![id.as_str()], session_from_row)
+            .optional()?
+            .transpose()?)
+    }
+
+    pub fn list_sessions(&self, f: &SessionListParams) -> Result<Vec<SessionInfo>> {
+        let limit = f.limit.unwrap_or(200).min(5000) as i64;
+        let sql = format!("{SESSION_SELECT} ORDER BY s.created_at DESC, s.id DESC");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map([], session_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let s = r??;
+            if let Some(p) = &f.provider
+                && &s.provider != p
+            {
+                continue;
+            }
+            if !f.states.is_empty() && !f.states.contains(&s.state) {
+                continue;
+            }
+            if !f.labels.iter().all(|(k, v)| s.labels.get(k) == Some(v)) {
+                continue;
+            }
+            out.push(s);
+            if out.len() as i64 >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Ids of sessions in any of `states`.
+    pub fn sessions_in_states(&self, states: &[SessionState]) -> Result<Vec<SessionId>> {
+        let mut stmt = self.conn.prepare("SELECT id, state FROM sessions")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (id, st) = r?;
+            if SessionState::parse(&st).is_some_and(|s| states.contains(&s)) {
+                out.push(SessionId(id));
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- turns ----
+
+    pub fn insert_turn(
+        &self,
+        id: &TurnId,
+        session: &SessionId,
+        input: &Input,
+        status: &str,
+        at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO turns (id, session_id, input, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id.as_str(), session.as_str(), serde_json::to_string(input)?, status, at],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_turn_status(
+        &self,
+        id: &TurnId,
+        status: &str,
+        failure: Option<&Failure>,
+        ended_at: Option<&str>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "UPDATE turns SET status = ?2, failure = ?3, ended_at = COALESCE(?4, ended_at) WHERE id = ?1",
+            params![
+                id.as_str(),
+                status,
+                failure.map(serde_json::to_string).transpose()?,
+                ended_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Turns still `queued` or `running` (after a daemon restart these are orphans).
+    pub fn open_turns(&self, session: &SessionId) -> Result<Vec<(TurnId, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, status FROM turns WHERE session_id = ?1 AND status IN ('queued', 'running') ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(params![session.as_str()], |r| {
+            Ok((TurnId(r.get(0)?), r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    // ---- events ----
+
+    /// Append an event; assigns the session's next `seq` and the global `cursor`.
+    pub fn append_event(
+        &mut self,
+        session: &SessionId,
+        turn: Option<&TurnId>,
+        at: &str,
+        body: EventBody,
+    ) -> Result<Event> {
+        let body_json = serde_json::to_string(&body)?;
+        let item_kind = match &body {
+            EventBody::ItemStarted { item }
+            | EventBody::ItemUpdated { item }
+            | EventBody::ItemCompleted { item } => Some(item.kind()),
+            _ => None,
+        };
+        let tx = self.conn.transaction()?;
+        let seq: u64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
+            params![session.as_str()],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO events (session_id, seq, turn_id, type, item_kind, at, body) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                session.as_str(),
+                seq,
+                turn.map(|t| t.as_str()),
+                body.type_name(),
+                item_kind,
+                at,
+                body_json
+            ],
+        )?;
+        let cursor = tx.last_insert_rowid() as u64;
+        tx.commit()?;
+        Ok(Event {
+            cursor,
+            session: session.clone(),
+            seq,
+            turn: turn.cloned(),
+            at: at.to_owned(),
+            body,
+        })
+    }
+
+    pub fn max_cursor(&self) -> Result<u64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COALESCE(MAX(cursor), 0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// Events with `after < cursor <= upto`, optionally only for `sessions`, in cursor order.
+    pub fn events_between(
+        &self,
+        after: u64,
+        upto: u64,
+        sessions: &[SessionId],
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cursor, session_id, seq, turn_id, at, body FROM events WHERE cursor > ?1 AND cursor <= ?2 ORDER BY cursor LIMIT ?3",
+        )?;
+        let mut out = Vec::new();
+        let mut last = after;
+        // Page through so a session filter does not starve the limit.
+        loop {
+            let rows: Vec<Event> = stmt
+                .query_map(params![last.min(i64::MAX as u64) as i64, upto.min(i64::MAX as u64) as i64, limit as i64], event_from_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                break;
+            }
+            last = rows.last().map(|e| e.cursor).unwrap_or(last);
+            out.extend(
+                rows.into_iter()
+                    .filter(|e| sessions.is_empty() || sessions.contains(&e.session)),
+            );
+            if out.len() >= limit as usize {
+                out.truncate(limit as usize);
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// A session's events with `seq > after_seq`, in order.
+    pub fn session_events(
+        &self,
+        session: &SessionId,
+        after_seq: u64,
+        limit: u32,
+    ) -> Result<Vec<Event>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT cursor, session_id, seq, turn_id, at, body FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![session.as_str(), after_seq.min(i64::MAX as u64) as i64, limit as i64], event_from_row)?;
+        rows.map(|r| r?).collect()
+    }
+
+    /// The newest `rate_limit` item reported by any session of this provider account.
+    pub fn latest_rate_limit(
+        &self,
+        provider: &ProviderId,
+        account: &AccountId,
+    ) -> Result<Option<(RateLimit, String)>> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT e.body, e.at FROM events e JOIN sessions s ON s.id = e.session_id
+                 WHERE e.item_kind = 'rate_limit' AND s.provider = ?1 AND s.account = ?2
+                 ORDER BY e.cursor DESC LIMIT 1",
+                params![provider.as_str(), account.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((body, at)) = row else { return Ok(None) };
+        match serde_json::from_str::<EventBody>(&body)? {
+            EventBody::ItemCompleted { item }
+            | EventBody::ItemStarted { item }
+            | EventBody::ItemUpdated { item } => match item.body {
+                ItemBody::RateLimit(r) => Ok(Some((r, at))),
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    // ---- requests ----
+
+    pub fn insert_request(
+        &self,
+        session: &SessionId,
+        turn: Option<&TurnId>,
+        native_key: &str,
+        generation: u64,
+        request: &Request,
+        at: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO requests (id, session_id, turn_id, native_key, generation, body, state, opened_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                request.request_id.as_str(),
+                session.as_str(),
+                turn.map(|t| t.as_str()),
+                native_key,
+                generation,
+                serde_json::to_string(request)?,
+                request.state.as_str(),
+                at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_request(&self, id: &RequestId) -> Result<Option<StoredRequest>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT body, session_id, turn_id, native_key, generation FROM requests WHERE id = ?1",
+                params![id.as_str()],
+                request_from_row,
+            )
+            .optional()?
+            .transpose()?)
+    }
+
+    /// Record the final state of a request (answered or cancelled).
+    pub fn resolve_request(&self, request: &Request, at: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE requests SET body = ?2, state = ?3, answered_by = ?4, answered_at = ?5 WHERE id = ?1",
+            params![
+                request.request_id.as_str(),
+                serde_json::to_string(request)?,
+                request.state.as_str(),
+                request.answered_by,
+                at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_requests(&self, session: &SessionId) -> Result<Vec<StoredRequest>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT body, session_id, turn_id, native_key, generation FROM requests
+             WHERE session_id = ?1 AND state = 'pending' ORDER BY opened_at",
+        )?;
+        let rows = stmt.query_map(params![session.as_str()], request_from_row)?;
+        rows.map(|r| r?).collect()
+    }
+
+    // ---- accounts ----
+
+    pub fn add_account(&self, a: &Account) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO accounts (provider, id, dir) VALUES (?1, ?2, ?3)",
+            params![a.provider.as_str(), a.id.as_str(), a.dir.clone().unwrap_or_default()],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_accounts(&self, provider: Option<&ProviderId>) -> Result<Vec<Account>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT provider, id, dir FROM accounts ORDER BY provider, id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Account {
+                provider: ProviderId(r.get(0)?),
+                id: AccountId(r.get(1)?),
+                dir: Some(r.get(2)?),
+            })
+        })?;
+        let mut out = Vec::new();
+        for a in rows {
+            let a = a?;
+            if provider.is_none_or(|p| p == &a.provider) {
+                out.push(a);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn get_account(&self, provider: &ProviderId, id: &AccountId) -> Result<Option<Account>> {
+        Ok(self
+            .list_accounts(Some(provider))?
+            .into_iter()
+            .find(|a| &a.id == id))
+    }
+}
+
+const SESSION_SELECT: &str = "SELECT s.id, s.provider, s.account, s.native_id, s.cwd, s.model, s.effort, s.policy, s.labels, s.state, s.limited, s.title, s.created_at, s.updated_at,
+    (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
+    (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id AND r.state = 'pending'),
+    (SELECT COALESCE(MAX(cursor), 0) FROM events e WHERE e.session_id = s.id)
+    FROM sessions s";
+
+fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInfo>> {
+    let policy: String = r.get(7)?;
+    let labels: String = r.get(8)?;
+    let state: String = r.get(9)?;
+    let limited: Option<String> = r.get(10)?;
+    let build = || -> Result<SessionInfo> {
+        Ok(SessionInfo {
+            id: SessionId(r.get(0)?),
+            provider: ProviderId(r.get(1)?),
+            account: AccountId(r.get(2)?),
+            native_id: r.get(3)?,
+            cwd: r.get(4)?,
+            model: r.get(5)?,
+            effort: r.get(6)?,
+            policy: serde_json::from_str(&policy)?,
+            labels: serde_json::from_str(&labels)?,
+            state: SessionState::parse(&state).unwrap_or(SessionState::Idle),
+            limited: limited.as_deref().map(serde_json::from_str).transpose()?,
+            title: r.get(11)?,
+            created_at: r.get(12)?,
+            updated_at: r.get(13)?,
+            turns: r.get::<_, i64>(14)? as u32,
+            pending_requests: r.get::<_, i64>(15)? as u32,
+            live: false,
+            last_cursor: r.get::<_, i64>(16)? as u64,
+        })
+    };
+    Ok(build())
+}
+
+fn event_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Event>> {
+    let body: String = r.get(5)?;
+    let cursor: i64 = r.get(0)?;
+    let session: String = r.get(1)?;
+    let seq: i64 = r.get(2)?;
+    let turn: Option<String> = r.get(3)?;
+    let at: String = r.get(4)?;
+    Ok(serde_json::from_str::<EventBody>(&body)
+        .map_err(StoreError::from)
+        .map(|body| Event {
+            cursor: cursor as u64,
+            session: SessionId(session),
+            seq: seq as u64,
+            turn: turn.map(TurnId),
+            at,
+            body,
+        }))
+}
+
+fn request_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<StoredRequest>> {
+    let body: String = r.get(0)?;
+    let session: String = r.get(1)?;
+    let turn: Option<String> = r.get(2)?;
+    let native_key: String = r.get(3)?;
+    let generation: i64 = r.get(4)?;
+    Ok(serde_json::from_str::<Request>(&body)
+        .map_err(StoreError::from)
+        .map(|request| StoredRequest {
+            request,
+            session: SessionId(session),
+            turn: turn.map(TurnId),
+            native_key,
+            generation: generation as u64,
+        }))
+}
+
+fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn session(id: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            provider: "claude".into(),
+            account: "default".into(),
+            native_id: None,
+            cwd: "/tmp".into(),
+            model: None,
+            effort: None,
+            policy: Policy::ask(),
+            labels: BTreeMap::from([("consumer".into(), "test".into())]),
+            state: SessionState::Idle,
+            limited: None,
+            title: None,
+            created_at: "2026-12-05T00:00:00.000Z".into(),
+            updated_at: "2026-12-05T00:00:00.000Z".into(),
+            turns: 0,
+            pending_requests: 0,
+            live: false,
+            last_cursor: 0,
+        }
+    }
+
+    #[test]
+    fn seq_is_per_session_and_cursor_global() {
+        let mut st = Store::open_in_memory().unwrap();
+        st.insert_session(&session("a")).unwrap();
+        st.insert_session(&session("b")).unwrap();
+        let notice = |m: &str| EventBody::SessionNotice {
+            level: NoticeLevel::Info,
+            code: "t".into(),
+            message: m.into(),
+        };
+        let e1 = st.append_event(&"a".into(), None, "t", notice("1")).unwrap();
+        let e2 = st.append_event(&"b".into(), None, "t", notice("2")).unwrap();
+        let e3 = st.append_event(&"a".into(), None, "t", notice("3")).unwrap();
+        assert_eq!((e1.seq, e2.seq, e3.seq), (1, 1, 2));
+        assert!(e1.cursor < e2.cursor && e2.cursor < e3.cursor);
+        assert_eq!(st.max_cursor().unwrap(), e3.cursor);
+        let a = st.events_between(0, u64::MAX, &["a".into()], 10).unwrap();
+        assert_eq!(a.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
+        let after = st.events_between(e1.cursor, u64::MAX, &[], 10).unwrap();
+        assert_eq!(after.len(), 2);
+        assert_eq!(st.session_events(&"a".into(), 1, 10).unwrap()[0].cursor, e3.cursor);
+        let info = st.get_session(&"a".into()).unwrap().unwrap();
+        assert_eq!(info.last_cursor, e3.cursor);
+    }
+
+    #[test]
+    fn list_filters_by_label_and_state() {
+        let st = Store::open_in_memory().unwrap();
+        st.insert_session(&session("a")).unwrap();
+        let mut b = session("b");
+        b.labels.insert("consumer".into(), "worklog".into());
+        st.insert_session(&b).unwrap();
+        st.set_session_state(&"b".into(), SessionState::NeedsYou, None, "t").unwrap();
+        let f = SessionListParams {
+            labels: BTreeMap::from([("consumer".into(), "worklog".into())]),
+            ..Default::default()
+        };
+        assert_eq!(st.list_sessions(&f).unwrap()[0].id.as_str(), "b");
+        let f = SessionListParams {
+            states: vec![SessionState::NeedsYou],
+            ..Default::default()
+        };
+        assert_eq!(st.list_sessions(&f).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        let st = Store::open_in_memory().unwrap();
+        st.insert_session(&session("a")).unwrap();
+        let mut req = Request {
+            request_id: "req_1".into(),
+            state: RequestState::Pending,
+            options: DecisionKind::APPROVAL.to_vec(),
+            ask: Ask::Approval(Approval {
+                approval_kind: ApprovalKind::Command,
+                title: "Bash: ls".into(),
+                detail: None,
+                tool_name: "Bash".into(),
+                input: serde_json::json!({"command": "ls"}),
+                item_id: None,
+                blocked_path: None,
+                reason: None,
+            }),
+            decision: None,
+            answered_by: None,
+        };
+        st.insert_request(&"a".into(), None, "native-1", 3, &req, "t").unwrap();
+        assert_eq!(st.pending_requests(&"a".into()).unwrap().len(), 1);
+        req.state = RequestState::Answered;
+        req.decision = Some(Decision::Allow);
+        st.resolve_request(&req, "t2").unwrap();
+        let got = st.get_request(&"req_1".into()).unwrap().unwrap();
+        assert_eq!(got.request.state, RequestState::Answered);
+        assert_eq!(got.generation, 3);
+        assert!(st.pending_requests(&"a".into()).unwrap().is_empty());
+    }
+}
