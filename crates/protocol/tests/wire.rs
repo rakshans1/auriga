@@ -162,3 +162,18 @@ fn flattened_fields_never_collide() {
         json!({"mode": "ask"})
     );
 }
+
+#[test]
+fn committed_schema_is_current() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../schema/auriga.schema.json"
+    );
+    let committed = std::fs::read_to_string(path).expect("run `just schema`");
+    let fresh =
+        serde_json::to_string_pretty(&auriga_protocol::schema::protocol_schema()).unwrap() + "\n";
+    assert!(
+        committed == fresh,
+        "schema/auriga.schema.json is stale: run `just schema`"
+    );
+}

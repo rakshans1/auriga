@@ -1,0 +1,2854 @@
+{
+  "$defs": {
+    "Account": {
+      "properties": {
+        "dir": {
+          "description": "The CLI config dir; absent for `default`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/AccountId"
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        }
+      },
+      "required": [
+        "id",
+        "provider"
+      ],
+      "type": "object"
+    },
+    "AccountId": {
+      "description": "An account of a provider. `default` is the CLI's own config directory.",
+      "type": "string"
+    },
+    "AccountsAddParams": {
+      "properties": {
+        "dir": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/AccountId"
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        }
+      },
+      "required": [
+        "provider",
+        "id",
+        "dir"
+      ],
+      "type": "object"
+    },
+    "AccountsListParams": {
+      "properties": {
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "AccountsListResult": {
+      "properties": {
+        "accounts": {
+          "items": {
+            "$ref": "#/$defs/Account"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "accounts"
+      ],
+      "type": "object"
+    },
+    "Approval": {
+      "description": "Permission for one tool use.",
+      "properties": {
+        "approval_kind": {
+          "$ref": "#/$defs/ApprovalKind"
+        },
+        "blocked_path": {
+          "description": "The path outside the allowed directories that triggered the ask, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "description": "Longer explanation from the provider, if any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "default": null,
+          "description": "The tool's input as the provider sent it."
+        },
+        "item_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ItemId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tool item this approval gates, when it has one."
+        },
+        "reason": {
+          "description": "Why the provider asked (a rule, the mode, …), if it said.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "description": "One line for the dialog title, e.g. `Bash: git push` or `Write hello.txt`.",
+          "type": "string"
+        },
+        "tool_name": {
+          "description": "The provider's tool name (`Bash`, `Edit`, `mcp__github__create_pr`, …).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "approval_kind",
+        "title",
+        "tool_name"
+      ],
+      "type": "object"
+    },
+    "ApprovalKind": {
+      "enum": [
+        "command",
+        "file",
+        "tool",
+        "network"
+      ],
+      "type": "string"
+    },
+    "DaemonStatus": {
+      "properties": {
+        "clients": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cursor": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "data_dir": {
+          "type": "string"
+        },
+        "live_sessions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "pid": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocol": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "socket": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "started_at": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "protocol",
+        "pid",
+        "started_at",
+        "data_dir",
+        "live_sessions",
+        "clients",
+        "cursor"
+      ],
+      "type": "object"
+    },
+    "Decision": {
+      "description": "The answer to a request.",
+      "oneOf": [
+        {
+          "description": "Allow this one tool use.",
+          "properties": {
+            "kind": {
+              "const": "allow",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Allow this and remember it for the rest of the session. `rule` narrows what is\nremembered (provider syntax, e.g. `Bash(npm test:*)`); omitted, the provider's own\nsuggestion (or the whole tool) is used. Never written to the user's settings files.",
+          "properties": {
+            "kind": {
+              "const": "allow_for_session",
+              "type": "string"
+            },
+            "rule": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refuse; the agent sees `message` and carries on.",
+          "properties": {
+            "kind": {
+              "const": "deny",
+              "type": "string"
+            },
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Refuse and stop the turn.",
+          "properties": {
+            "kind": {
+              "const": "deny_and_stop",
+              "type": "string"
+            },
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Answer a question: question text → chosen label(s) or free text.\nSeveral labels for a multi-select question are joined with \", \".",
+          "properties": {
+            "answers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "type": "object"
+            },
+            "kind": {
+              "const": "answer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "answers"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DecisionKind": {
+      "description": "The decisions a request accepts (`Request.options`).",
+      "enum": [
+        "allow",
+        "allow_for_session",
+        "deny",
+        "deny_and_stop",
+        "answer"
+      ],
+      "type": "string"
+    },
+    "DeltaField": {
+      "oneOf": [
+        {
+          "const": "text",
+          "description": "`message.text` / `reasoning.text`.",
+          "type": "string"
+        },
+        {
+          "const": "output",
+          "description": "`command.output` / `tool.output`.",
+          "type": "string"
+        }
+      ]
+    },
+    "Event": {
+      "description": "One entry of the event log.\n\n`seq` is per session, starts at 1 and has no gaps. `cursor` is global across all sessions\nand strictly increasing; a client that reconnects passes its last cursor as\n`events.subscribe.after_cursor` and receives everything after it, in order.",
+      "oneOf": [
+        {
+          "description": "A session was created. Always the session's first event.",
+          "properties": {
+            "info": {
+              "$ref": "#/$defs/SessionInfo"
+            },
+            "type": {
+              "const": "session.created",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "info"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session's state changed.",
+          "properties": {
+            "limited": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Limited"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/SessionState"
+            },
+            "type": {
+              "const": "session.state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider's native session id is known (or changed after a lost resume).",
+          "properties": {
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "native_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.native",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "native_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something the user should know that is not an item: a resume that started fresh,\na process stopped while idle, a daemon restart.",
+          "properties": {
+            "code": {
+              "description": "Stable machine code: `resume_lost`, `idle_stopped`, `daemon_restarted`, …",
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/$defs/NoticeLevel"
+            },
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.notice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "level",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A turn started running.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/Input"
+            },
+            "type": {
+              "const": "turn.started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/Item"
+            },
+            "type": {
+              "const": "item.started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Appended text for a streaming field of an item.",
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "field": {
+              "$ref": "#/$defs/DeltaField"
+            },
+            "item_id": {
+              "$ref": "#/$defs/ItemId"
+            },
+            "type": {
+              "const": "item.delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item_id",
+            "field",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The item changed (its full current value).",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/Item"
+            },
+            "type": {
+              "const": "item.updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The item's final value.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/Item"
+            },
+            "type": {
+              "const": "item.completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The turn ended. Exactly one per started turn.",
+          "properties": {
+            "failure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Failure"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/TurnStatus"
+            },
+            "type": {
+              "const": "turn.terminal",
+              "type": "string"
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Usage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "status"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "at": {
+          "description": "RFC 3339 with milliseconds, UTC.",
+          "type": "string"
+        },
+        "cursor": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "cursor",
+        "session",
+        "seq",
+        "at"
+      ],
+      "type": "object"
+    },
+    "EventBody": {
+      "description": "The event payload, tagged by `type`.",
+      "oneOf": [
+        {
+          "description": "A session was created. Always the session's first event.",
+          "properties": {
+            "info": {
+              "$ref": "#/$defs/SessionInfo"
+            },
+            "type": {
+              "const": "session.created",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "info"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The session's state changed.",
+          "properties": {
+            "limited": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Limited"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/SessionState"
+            },
+            "type": {
+              "const": "session.state",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "state"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The provider's native session id is known (or changed after a lost resume).",
+          "properties": {
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "native_id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.native",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "native_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Something the user should know that is not an item: a resume that started fresh,\na process stopped while idle, a daemon restart.",
+          "properties": {
+            "code": {
+              "description": "Stable machine code: `resume_lost`, `idle_stopped`, `daemon_restarted`, …",
+              "type": "string"
+            },
+            "level": {
+              "$ref": "#/$defs/NoticeLevel"
+            },
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "const": "session.notice",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "level",
+            "code",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A turn started running.",
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/Input"
+            },
+            "type": {
+              "const": "turn.started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/Item"
+            },
+            "type": {
+              "const": "item.started",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Appended text for a streaming field of an item.",
+          "properties": {
+            "delta": {
+              "type": "string"
+            },
+            "field": {
+              "$ref": "#/$defs/DeltaField"
+            },
+            "item_id": {
+              "$ref": "#/$defs/ItemId"
+            },
+            "type": {
+              "const": "item.delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item_id",
+            "field",
+            "delta"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The item changed (its full current value).",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/Item"
+            },
+            "type": {
+              "const": "item.updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The item's final value.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/Item"
+            },
+            "type": {
+              "const": "item.completed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The turn ended. Exactly one per started turn.",
+          "properties": {
+            "failure": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Failure"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/TurnStatus"
+            },
+            "type": {
+              "const": "turn.terminal",
+              "type": "string"
+            },
+            "usage": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Usage"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "type",
+            "status"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "EventFilter": {
+      "properties": {
+        "sessions": {
+          "description": "Only these sessions. Empty: all sessions.",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          },
+          "type": "array"
+        },
+        "types": {
+          "description": "Only these event types (`item.delta`, …). Empty: all.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "EventNotification": {
+      "description": "`event` notification params.",
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/Event"
+        },
+        "subscription": {
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "subscription",
+        "event"
+      ],
+      "type": "object"
+    },
+    "EventsReadParams": {
+      "properties": {
+        "after_seq": {
+          "default": 0,
+          "description": "Return events with seq greater than this. Default 0.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "description": "Default 500, max 5000.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
+    "EventsReadResult": {
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/$defs/Event"
+          },
+          "type": "array"
+        },
+        "more": {
+          "description": "More events exist after the last one returned.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "events",
+        "more"
+      ],
+      "type": "object"
+    },
+    "Failure": {
+      "description": "A classified failure.",
+      "properties": {
+        "class": {
+          "$ref": "#/$defs/FailureClass"
+        },
+        "message": {
+          "description": "Human-readable detail, usually the provider's own words.",
+          "type": "string"
+        },
+        "reset_at": {
+          "description": "For `usage_limit`: when the window reopens (RFC 3339).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "retryable": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "class",
+        "message",
+        "retryable"
+      ],
+      "type": "object"
+    },
+    "FailureClass": {
+      "description": "Why something failed, in words a UI can act on.",
+      "oneOf": [
+        {
+          "const": "usage_limit",
+          "description": "The plan's usage window is exhausted; `reset_at` says when it reopens.",
+          "type": "string"
+        },
+        {
+          "const": "auth",
+          "description": "The CLI is not signed in, or its sign-in expired.",
+          "type": "string"
+        },
+        {
+          "const": "not_installed",
+          "description": "The provider's CLI is not installed or not on the login PATH.",
+          "type": "string"
+        },
+        {
+          "const": "crashed",
+          "description": "The CLI process exited unexpectedly.",
+          "type": "string"
+        },
+        {
+          "const": "timeout",
+          "description": "The CLI did not answer in time.",
+          "type": "string"
+        },
+        {
+          "const": "resume_lost",
+          "description": "The native session could not be resumed (auriga starts fresh with a summary).",
+          "type": "string"
+        },
+        {
+          "const": "provider_error",
+          "description": "The provider reported an error (API error, overload, bad request, …).",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "The work was cancelled by the user or by `stop_all`.",
+          "type": "string"
+        }
+      ]
+    },
+    "FileChange": {
+      "properties": {
+        "diff": {
+          "description": "Unified diff when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/FileChangeKind"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "FileChangeKind": {
+      "enum": [
+        "add",
+        "update",
+        "delete"
+      ],
+      "type": "string"
+    },
+    "Input": {
+      "description": "What the user sends into a turn.",
+      "properties": {
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "InterruptResult": {
+      "properties": {
+        "interrupted": {
+          "description": "False when nothing was running.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "interrupted"
+      ],
+      "type": "object"
+    },
+    "Item": {
+      "description": "One thing a turn is made of. Items start, may receive deltas and updates, and complete.\nInstantaneous items (`usage`, `rate_limit`) arrive as a single `item.completed`.",
+      "oneOf": [
+        {
+          "description": "Assistant text. Streams through `item.delta` with `field: \"text\"`.",
+          "properties": {
+            "kind": {
+              "const": "message",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Model reasoning. May be empty when the provider only reports that it thought.",
+          "properties": {
+            "kind": {
+              "const": "reasoning",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A shell command.",
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "command",
+              "type": "string"
+            },
+            "output": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One or more file edits.",
+          "properties": {
+            "changes": {
+              "items": {
+                "$ref": "#/$defs/FileChange"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "file_change",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "changes"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Any other tool, MCP tools included.",
+          "properties": {
+            "input": {
+              "default": null
+            },
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "output": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "server": {
+              "description": "MCP server name, for MCP tools.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Web search or fetch.",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/WebAction"
+            },
+            "kind": {
+              "const": "web",
+              "type": "string"
+            },
+            "output": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "query": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The agent's todo list; each update replaces the whole list.",
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/PlanEntry"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "entries"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A subagent; its own items carry `parent` = this item's id.",
+          "properties": {
+            "agent_type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "subagent",
+              "type": "string"
+            },
+            "output": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Request",
+          "description": "An approval or a question waiting for `request.respond`.",
+          "properties": {
+            "kind": {
+              "const": "request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Usage",
+          "description": "Token and cost accounting for the turn, as the CLI reports it.",
+          "properties": {
+            "kind": {
+              "const": "usage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/RateLimit",
+          "description": "The plan's usage windows, as the CLI reports them.",
+          "properties": {
+            "kind": {
+              "const": "rate_limit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "parent": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ItemId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The subagent item this item belongs to, when a subagent produced it."
+        },
+        "status": {
+          "$ref": "#/$defs/ItemStatus"
+        }
+      },
+      "required": [
+        "id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ItemBody": {
+      "description": "The kind-specific part of an item, tagged by `kind`.",
+      "oneOf": [
+        {
+          "description": "Assistant text. Streams through `item.delta` with `field: \"text\"`.",
+          "properties": {
+            "kind": {
+              "const": "message",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Model reasoning. May be empty when the provider only reports that it thought.",
+          "properties": {
+            "kind": {
+              "const": "reasoning",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A shell command.",
+          "properties": {
+            "command": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "command",
+              "type": "string"
+            },
+            "output": {
+              "default": "",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One or more file edits.",
+          "properties": {
+            "changes": {
+              "items": {
+                "$ref": "#/$defs/FileChange"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "file_change",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "changes"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Any other tool, MCP tools included.",
+          "properties": {
+            "input": {
+              "default": null
+            },
+            "kind": {
+              "const": "tool",
+              "type": "string"
+            },
+            "name": {
+              "type": "string"
+            },
+            "output": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "server": {
+              "description": "MCP server name, for MCP tools.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Web search or fetch.",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/WebAction"
+            },
+            "kind": {
+              "const": "web",
+              "type": "string"
+            },
+            "output": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "query": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The agent's todo list; each update replaces the whole list.",
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/PlanEntry"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "entries"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A subagent; its own items carry `parent` = this item's id.",
+          "properties": {
+            "agent_type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "kind": {
+              "const": "subagent",
+              "type": "string"
+            },
+            "output": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Request",
+          "description": "An approval or a question waiting for `request.respond`.",
+          "properties": {
+            "kind": {
+              "const": "request",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Usage",
+          "description": "Token and cost accounting for the turn, as the CLI reports it.",
+          "properties": {
+            "kind": {
+              "const": "usage",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/RateLimit",
+          "description": "The plan's usage windows, as the CLI reports them.",
+          "properties": {
+            "kind": {
+              "const": "rate_limit",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ItemId": {
+      "description": "An item within a turn. Unique within its session.",
+      "type": "string"
+    },
+    "ItemStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "in_progress",
+            "completed",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "declined",
+          "description": "A tool use the user (or policy) refused.",
+          "type": "string"
+        },
+        {
+          "const": "cancelled",
+          "description": "Withdrawn: the turn was interrupted, or the provider cancelled the request.",
+          "type": "string"
+        }
+      ]
+    },
+    "Limited": {
+      "description": "The reason attached to `idle` when a usage window is exhausted.",
+      "properties": {
+        "reset_at": {
+          "description": "When the window reopens (RFC 3339), if the provider said.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "window": {
+          "description": "The window that is exhausted (`five_hour`, `seven_day`, …), if known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "NoticeLevel": {
+      "enum": [
+        "info",
+        "warning",
+        "error"
+      ],
+      "type": "string"
+    },
+    "OkResult": {
+      "properties": {
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok"
+      ],
+      "type": "object"
+    },
+    "PlanEntry": {
+      "properties": {
+        "status": {
+          "$ref": "#/$defs/PlanStatus"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "status"
+      ],
+      "type": "object"
+    },
+    "PlanStatus": {
+      "enum": [
+        "pending",
+        "in_progress",
+        "completed"
+      ],
+      "type": "string"
+    },
+    "Policy": {
+      "description": "Per-session approval policy.",
+      "properties": {
+        "allow_api_keys": {
+          "description": "Keep provider API-key variables in the CLI's environment. Default false: they are\nremoved so the CLI uses the user's subscription sign-in.",
+          "type": "boolean"
+        },
+        "allow_dirs": {
+          "description": "Extra directories the agent may read and edit, besides cwd.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "always_ask": {
+          "description": "Command prefixes that are always asked, whatever the mode (for example `git push`).\nauriga adds its own defaults (push, PR create/merge); this list extends them.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "mode": {
+          "$ref": "#/$defs/PolicyMode",
+          "default": "ask"
+        },
+        "network": {
+          "description": "Whether web fetch / search tools are available. Default true.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "PolicyMode": {
+      "description": "How much the agent may do without asking.",
+      "oneOf": [
+        {
+          "const": "ask",
+          "description": "Every tool use that the CLI would prompt for becomes a request.",
+          "type": "string"
+        },
+        {
+          "const": "auto_edits",
+          "description": "File edits inside cwd and `allow_dirs` are allowed; everything else is asked.",
+          "type": "string"
+        },
+        {
+          "const": "auto",
+          "description": "The provider's own automatic mode (sandboxed / classifier-approved); the rest is asked.",
+          "type": "string"
+        },
+        {
+          "const": "full",
+          "description": "Everything is allowed, except `always_ask`.",
+          "type": "string"
+        }
+      ]
+    },
+    "Probe": {
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AccountId"
+        },
+        "api_key_source": {
+          "description": "`none` on a subscription sign-in; anything else means an API key is in use.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "email": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Failure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Last-known limits from the event log (Claude reports them only during a turn)."
+        },
+        "models": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "organization": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plan": {
+          "description": "The plan as the CLI names it (`Claude Max`, `pro`, …).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        },
+        "signed_in": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "account",
+        "signed_in"
+      ],
+      "type": "object"
+    },
+    "ProbeParams": {
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "ProviderId": {
+      "description": "A provider: `claude`, `codex`, or `acp:<agent>` (for example `acp:agy`).",
+      "type": "string"
+    },
+    "ProviderInfo": {
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ProviderId"
+        },
+        "installed": {
+          "type": "boolean"
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "supported": {
+          "description": "Whether this auriga build can drive it.",
+          "type": "boolean"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "installed",
+        "supported"
+      ],
+      "type": "object"
+    },
+    "ProvidersListResult": {
+      "properties": {
+        "providers": {
+          "items": {
+            "$ref": "#/$defs/ProviderInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "providers"
+      ],
+      "type": "object"
+    },
+    "Question": {
+      "description": "The agent asks the user something.",
+      "properties": {
+        "item_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ItemId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The tool item that asked, when it has one."
+        },
+        "questions": {
+          "items": {
+            "$ref": "#/$defs/QuestionPrompt"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "questions"
+      ],
+      "type": "object"
+    },
+    "QuestionOption": {
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "QuestionPrompt": {
+      "properties": {
+        "free_text": {
+          "default": true,
+          "description": "Free text is accepted besides the options.",
+          "type": "boolean"
+        },
+        "header": {
+          "description": "A short label for the question.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "multi_select": {
+          "default": false,
+          "type": "boolean"
+        },
+        "options": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/QuestionOption"
+          },
+          "type": "array"
+        },
+        "question": {
+          "description": "The full question; also the key in `Decision::Answer.answers`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "question"
+      ],
+      "type": "object"
+    },
+    "RateLimit": {
+      "properties": {
+        "limit_status": {
+          "$ref": "#/$defs/RateLimitStatus",
+          "description": "The worst status across windows. (Not `status`: that is the item's own field.)"
+        },
+        "windows": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RateWindow"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "limit_status"
+      ],
+      "type": "object"
+    },
+    "RateLimitStatus": {
+      "enum": [
+        "allowed",
+        "warning",
+        "rejected"
+      ],
+      "type": "string"
+    },
+    "RateWindow": {
+      "properties": {
+        "reset_at": {
+          "description": "RFC 3339.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/RateLimitStatus"
+        },
+        "used_percent": {
+          "description": "0–100, when the provider reports it.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "window": {
+          "description": "`five_hour`, `seven_day`, `seven_day_opus`, … (provider names, passed through).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "window",
+        "status"
+      ],
+      "type": "object"
+    },
+    "Request": {
+      "description": "An approval or a question. Lives inside a `request` item; the item completes when the\nrequest is answered or cancelled.",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Approval",
+          "properties": {
+            "request_kind": {
+              "const": "approval",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_kind"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Question",
+          "properties": {
+            "request_kind": {
+              "const": "question",
+              "type": "string"
+            }
+          },
+          "required": [
+            "request_kind"
+          ],
+          "type": "object"
+        }
+      ],
+      "properties": {
+        "answered_by": {
+          "description": "Who answered: a client name, `policy`, or `auriga` (cancelled on interrupt).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Decision"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set once answered."
+        },
+        "options": {
+          "description": "The decisions this request accepts.",
+          "items": {
+            "$ref": "#/$defs/DecisionKind"
+          },
+          "type": "array"
+        },
+        "request_id": {
+          "$ref": "#/$defs/RequestId"
+        },
+        "state": {
+          "$ref": "#/$defs/RequestState"
+        }
+      },
+      "required": [
+        "request_id",
+        "state",
+        "options"
+      ],
+      "type": "object"
+    },
+    "RequestId": {
+      "description": "A pending approval or question (`req_…`). Answers to any id that is not the\ncurrently pending one are rejected with `stale_request`.",
+      "type": "string"
+    },
+    "RequestState": {
+      "enum": [
+        "pending",
+        "answered",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "RespondParams": {
+      "properties": {
+        "by": {
+          "description": "Who is answering, for the audit log (e.g. `worklog`, `cli`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "decision": {
+          "$ref": "#/$defs/Decision"
+        },
+        "request_id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "request_id",
+        "decision"
+      ],
+      "type": "object"
+    },
+    "RespondResult": {
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/Request"
+        }
+      },
+      "required": [
+        "request"
+      ],
+      "type": "object"
+    },
+    "RpcError": {
+      "properties": {
+        "code": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RpcErrorData"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "RpcErrorData": {
+      "description": "Machine-readable error detail.",
+      "properties": {
+        "failure": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Failure"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "description": "Stable error name: `not_found`, `stale_request`, `invalid_state`, `invalid_params`,\n`not_implemented`, or `failure` (then `failure` is set).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "SessionCreateParams": {
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "input": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Input"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Start the first turn right away."
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy",
+          "default": {
+            "mode": "ask"
+          }
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        }
+      },
+      "required": [
+        "provider",
+        "cwd"
+      ],
+      "type": "object"
+    },
+    "SessionCreateResult": {
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/SessionInfo"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
+    "SessionDetail": {
+      "properties": {
+        "pending": {
+          "items": {
+            "$ref": "#/$defs/Request"
+          },
+          "type": "array"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionInfo"
+        }
+      },
+      "required": [
+        "session",
+        "pending"
+      ],
+      "type": "object"
+    },
+    "SessionId": {
+      "description": "An auriga session (`ses_…`). Stable across process restarts and resumes.",
+      "type": "string"
+    },
+    "SessionInfo": {
+      "description": "A session as `session.get` / `session.list` report it.",
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AccountId"
+        },
+        "created_at": {
+          "description": "RFC 3339.",
+          "type": "string"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "last_cursor": {
+          "description": "Global cursor of the session's latest event.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limited": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Limited"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "live": {
+          "description": "Whether a CLI process is running for this session right now.",
+          "type": "boolean"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_id": {
+          "description": "The provider's own session/thread id, once known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pending_requests": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy"
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        },
+        "state": {
+          "$ref": "#/$defs/SessionState"
+        },
+        "title": {
+          "description": "First words of the first input.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "turns": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updated_at": {
+          "description": "RFC 3339.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "provider",
+        "account",
+        "cwd",
+        "policy",
+        "state",
+        "created_at",
+        "updated_at",
+        "turns",
+        "pending_requests",
+        "live",
+        "last_cursor"
+      ],
+      "type": "object"
+    },
+    "SessionListParams": {
+      "properties": {
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Every label given must match.",
+          "type": "object"
+        },
+        "limit": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProviderId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "states": {
+          "items": {
+            "$ref": "#/$defs/SessionState"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "SessionListResult": {
+      "properties": {
+        "sessions": {
+          "items": {
+            "$ref": "#/$defs/SessionInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sessions"
+      ],
+      "type": "object"
+    },
+    "SessionRef": {
+      "properties": {
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
+    "SessionState": {
+      "description": "The five-word state vocabulary shared with frnk's sidebar.",
+      "oneOf": [
+        {
+          "const": "working",
+          "description": "A turn is running.",
+          "type": "string"
+        },
+        {
+          "const": "needs_you",
+          "description": "A turn is blocked on an approval or a question.",
+          "type": "string"
+        },
+        {
+          "const": "done",
+          "description": "The last turn completed; the session can take another.",
+          "type": "string"
+        },
+        {
+          "const": "idle",
+          "description": "No turn ran yet, or the last one was interrupted or failed. With `limited`, the\nprovider's usage window is exhausted until `limited.reset_at`.",
+          "type": "string"
+        },
+        {
+          "const": "ended",
+          "description": "The session was closed. `session.resume` reopens it.",
+          "type": "string"
+        }
+      ]
+    },
+    "StopAllResult": {
+      "properties": {
+        "stopped": {
+          "description": "Sessions that had a running turn or a live process.",
+          "items": {
+            "$ref": "#/$defs/SessionId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "stopped"
+      ],
+      "type": "object"
+    },
+    "SubscribeParams": {
+      "properties": {
+        "after_cursor": {
+          "description": "Replay every stored event with a larger cursor before going live. `0` replays all.\nAbsent: live events only.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "filter": {
+          "$ref": "#/$defs/EventFilter",
+          "default": {}
+        }
+      },
+      "type": "object"
+    },
+    "SubscribeResult": {
+      "properties": {
+        "cursor": {
+          "description": "The newest cursor at the moment of subscribing. Replay ends here; live events follow.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "subscription": {
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "subscription",
+        "cursor"
+      ],
+      "type": "object"
+    },
+    "SubscriptionId": {
+      "description": "A live `events.subscribe` subscription on one connection (`sub_…`).",
+      "type": "string"
+    },
+    "TurnId": {
+      "description": "A turn within a session (`turn_…`).",
+      "type": "string"
+    },
+    "TurnStartParams": {
+      "properties": {
+        "input": {
+          "$ref": "#/$defs/Input"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session",
+        "input"
+      ],
+      "type": "object"
+    },
+    "TurnStartResult": {
+      "properties": {
+        "queued": {
+          "description": "True when the turn waits behind a running one.",
+          "type": "boolean"
+        },
+        "turn": {
+          "$ref": "#/$defs/TurnId"
+        }
+      },
+      "required": [
+        "turn",
+        "queued"
+      ],
+      "type": "object"
+    },
+    "TurnStatus": {
+      "enum": [
+        "completed",
+        "interrupted",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "UnsubscribeParams": {
+      "properties": {
+        "subscription": {
+          "$ref": "#/$defs/SubscriptionId"
+        }
+      },
+      "required": [
+        "subscription"
+      ],
+      "type": "object"
+    },
+    "Usage": {
+      "properties": {
+        "cache_read_tokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cache_write_tokens": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "cost_usd": {
+          "description": "Equivalent API cost the CLI reports; on a subscription nothing is billed per token.",
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "duration_ms": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "input_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "output_tokens": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "input_tokens",
+        "output_tokens"
+      ],
+      "type": "object"
+    },
+    "UsageParams": {
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AccountId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "type": "object"
+    },
+    "UsageResult": {
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AccountId"
+        },
+        "limits": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RateLimit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Absent until a turn has reported limits."
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        },
+        "reported_at": {
+          "description": "When `limits` was reported (RFC 3339).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "account"
+      ],
+      "type": "object"
+    },
+    "WebAction": {
+      "enum": [
+        "search",
+        "fetch"
+      ],
+      "type": "string"
+    }
+  },
+  "$id": "https://github.com/rakshans1/auriga/schema/auriga.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "auriga protocol",
+  "x-methods": [
+    {
+      "doc": "Installed providers: version and path.",
+      "method": "providers.list",
+      "params": "-",
+      "result": "ProvidersListResult"
+    },
+    {
+      "doc": "Signed in? Plan, account and last-known limits. Spends no model tokens.",
+      "method": "providers.probe",
+      "params": "ProbeParams",
+      "result": "Probe"
+    },
+    {
+      "doc": "Accounts per provider (`default` plus added config dirs).",
+      "method": "accounts.list",
+      "params": "AccountsListParams",
+      "result": "AccountsListResult"
+    },
+    {
+      "doc": "Register another config dir (CLAUDE_CONFIG_DIR / CODEX_HOME) as an account.",
+      "method": "accounts.add",
+      "params": "AccountsAddParams",
+      "result": "Account"
+    },
+    {
+      "doc": "Create a session; with `input`, start its first turn.",
+      "method": "session.create",
+      "params": "SessionCreateParams",
+      "result": "SessionCreateResult"
+    },
+    {
+      "doc": "Reopen an ended session. The CLI process starts lazily on the next turn.",
+      "method": "session.resume",
+      "params": "SessionRef",
+      "result": "SessionInfo"
+    },
+    {
+      "doc": "Sessions, newest first, filtered by provider, state or labels.",
+      "method": "session.list",
+      "params": "SessionListParams",
+      "result": "SessionListResult"
+    },
+    {
+      "doc": "One session with its pending requests.",
+      "method": "session.get",
+      "params": "SessionRef",
+      "result": "SessionDetail"
+    },
+    {
+      "doc": "Interrupt, stop the process, mark ended.",
+      "method": "session.close",
+      "params": "SessionRef",
+      "result": "SessionInfo"
+    },
+    {
+      "doc": "Not implemented yet (returns not_implemented).",
+      "method": "session.fork",
+      "params": "SessionRef",
+      "result": "SessionInfo"
+    },
+    {
+      "doc": "Start a turn, or queue it behind the running one.",
+      "method": "turn.start",
+      "params": "TurnStartParams",
+      "result": "TurnStartResult"
+    },
+    {
+      "doc": "Send input into the running turn (starts one if idle).",
+      "method": "turn.steer",
+      "params": "TurnStartParams",
+      "result": "TurnStartResult"
+    },
+    {
+      "doc": "Stop the running turn; pending requests are cancelled, queued turns dropped.",
+      "method": "turn.interrupt",
+      "params": "SessionRef",
+      "result": "InterruptResult"
+    },
+    {
+      "doc": "Answer a pending request. Stale ids are rejected.",
+      "method": "request.respond",
+      "params": "RespondParams",
+      "result": "RespondResult"
+    },
+    {
+      "doc": "Stream `event` notifications; replay from `after_cursor` first.",
+      "method": "events.subscribe",
+      "params": "SubscribeParams",
+      "result": "SubscribeResult"
+    },
+    {
+      "doc": "Stop a subscription.",
+      "method": "events.unsubscribe",
+      "params": "UnsubscribeParams",
+      "result": "OkResult"
+    },
+    {
+      "doc": "Read a session's events by seq (paged replay).",
+      "method": "events.read",
+      "params": "EventsReadParams",
+      "result": "EventsReadResult"
+    },
+    {
+      "doc": "Last-known usage windows for a provider account.",
+      "method": "usage.get",
+      "params": "UsageParams",
+      "result": "UsageResult"
+    },
+    {
+      "doc": "Interrupt every running turn and stop every CLI process.",
+      "method": "stop_all",
+      "params": "-",
+      "result": "StopAllResult"
+    },
+    {
+      "doc": "Version, pid, uptime, socket, live sessions, clients.",
+      "method": "daemon.status",
+      "params": "-",
+      "result": "DaemonStatus"
+    }
+  ],
+  "x-protocol-version": 1,
+  "x-roots": [
+    "Account",
+    "AccountsAddParams",
+    "AccountsListParams",
+    "AccountsListResult",
+    "DaemonStatus",
+    "Decision",
+    "Event",
+    "EventBody",
+    "EventNotification",
+    "EventsReadParams",
+    "EventsReadResult",
+    "Failure",
+    "FailureClass",
+    "Input",
+    "InterruptResult",
+    "Item",
+    "ItemBody",
+    "OkResult",
+    "Policy",
+    "Probe",
+    "ProbeParams",
+    "ProvidersListResult",
+    "Request",
+    "RespondParams",
+    "RespondResult",
+    "RpcError",
+    "SessionCreateParams",
+    "SessionCreateResult",
+    "SessionDetail",
+    "SessionInfo",
+    "SessionListParams",
+    "SessionListResult",
+    "SessionRef",
+    "SessionState",
+    "StopAllResult",
+    "SubscribeParams",
+    "SubscribeResult",
+    "TurnStartParams",
+    "TurnStartResult",
+    "UnsubscribeParams",
+    "UsageParams",
+    "UsageResult"
+  ]
+}

@@ -264,6 +264,19 @@ impl Renderer {
                         self.line(s);
                     }
                 }
+                if let (Some(old), Some(new)) = (
+                    a.input.get("old_string").and_then(|c| c.as_str()),
+                    a.input.get("new_string").and_then(|c| c.as_str()),
+                ) {
+                    for l in old.lines().take(8) {
+                        let s = self.paint(RED, &format!("    -{l}"));
+                        self.line(s);
+                    }
+                    for l in new.lines().take(8) {
+                        let s = self.paint(GREEN, &format!("    +{l}"));
+                        self.line(s);
+                    }
+                }
                 if let Some(cmd) = a.input.get("command").and_then(|c| c.as_str())
                     && cmd.contains('\n')
                 {

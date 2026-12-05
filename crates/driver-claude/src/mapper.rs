@@ -42,6 +42,8 @@ pub struct Mapper {
     awaiting: Vec<String>,
     last_rejection: Option<RateLimit>,
     session_id: Option<String>,
+    /// claude's `total_cost_usd` is cumulative per process; turns report the difference.
+    cost_so_far: f64,
 }
 
 impl Mapper {
@@ -297,7 +299,11 @@ impl Mapper {
             .or_else(|| str_at(m, "user_message_uuid").map(|u| vec![u.to_owned()]))
             .unwrap_or_default();
         let (status, failure) = classify_result(m, self.last_rejection.as_ref());
-        let usage = usage(m);
+        let mut usage = usage(m);
+        if let Some(total) = usage.cost_usd {
+            usage.cost_usd = Some((total - self.cost_so_far).max(0.0));
+            self.cost_so_far = total;
+        }
         let id = str_at(m, "uuid")
             .map(|u| format!("usage_{u}"))
             .unwrap_or_else(|| clock::new_id("usage"));

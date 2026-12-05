@@ -1,0 +1,276 @@
+# auriga protocol
+
+Version 1 (`PROTOCOL_VERSION`). The types live in [`crates/protocol`](../crates/protocol/src); the
+machine-readable form is [`schema/auriga.schema.json`](../schema/auriga.schema.json) (`just schema`
+regenerates it, `auriga schema` prints it). This page is the contract a UI builds against; when it and
+the Rust types disagree, the types win and this page is a bug.
+
+## Transport
+
+`aurigad` speaks **JSON-RPC 2.0**, one JSON object per line (newline-delimited JSON, UTF-8, no
+`Content-Length` headers).
+
+| Where | How |
+| --- | --- |
+| Unix socket | `~/.auriga/aurigad.sock` (or `$AURIGA_SOCKET`; `$AURIGA_HOME` moves the whole dir). File 0600 in a 0700 dir. Many clients at once. |
+| stdio | `aurigad --stdio` serves one client on stdin/stdout and exits when stdin closes (for an app that spawns its own daemon). |
+| In process | Rust apps link `auriga-core` + drivers and call `SessionManager` directly; same types, same events. |
+
+- Requests carry an `id` (number or string). Each gets exactly one response with that `id`.
+  **Responses can arrive out of order**: a slow call (starting a CLI, an interrupt) never blocks the
+  connection. Match by `id`.
+- Events arrive as notifications: `{"jsonrpc":"2.0","method":"event","params":{"subscription":"sub_1","event":{…}}}`.
+- The `auriga` CLI starts `aurigad` in the background when nothing answers on the socket.
+
+## Methods
+
+| Method | Params | Result | What it does |
+| --- | --- | --- | --- |
+| `providers.list` | – | `{providers: ProviderInfo[]}` | Installed CLIs: `id`, `installed`, `version`, `path`, `supported`. |
+| `providers.probe` | `{provider, account?}` | `Probe` | Signed in? `plan`, `email`, `organization`, `api_key_source` (`none` = subscription), `models`, last-known `limits`. **Spends no model tokens** (Claude: the `initialize` handshake only). |
+| `accounts.list` | `{provider?}` | `{accounts: Account[]}` | `default` per provider plus added config dirs. |
+| `accounts.add` | `{provider, id, dir}` | `Account` | Another sign-in via `CLAUDE_CONFIG_DIR` (Codex: `CODEX_HOME`). |
+| `session.create` | `{provider, cwd, account?, model?, effort?, policy?, labels?, input?}` | `{session: SessionInfo, turn?}` | Creates a session (state `idle`). With `input`, starts the first turn. `cwd` must be an existing absolute directory. |
+| `session.resume` | `{session}` | `SessionInfo` | Reopens an `ended` session (to `idle`). The CLI process starts lazily on the next turn. |
+| `session.list` | `{provider?, states?, labels?, limit?}` | `{sessions: SessionInfo[]}` | Newest first. Every given label must match. |
+| `session.get` | `{session}` | `{session: SessionInfo, pending: Request[]}` | One session and its pending requests. |
+| `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. |
+| `session.fork` | `{session}` | – | Not implemented yet (`not_implemented`). |
+| `turn.start` | `{session, input: {text}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
+| `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in). Starts a turn when idle. |
+| `turn.interrupt` | `{session}` | `{interrupted}` | Stops the running turn: pending requests are withdrawn, queued turns dropped, the CLI asked to stop; killed after 10 s if it does not. `false` when nothing ran. |
+| `request.respond` | `{request_id, decision, by?}` | `{request: Request}` | Answers a pending request. `by` names the answering client in the audit log. |
+| `events.subscribe` | `{filter?: {sessions?, types?}, after_cursor?}` | `{subscription, cursor}` | Streams `event` notifications. With `after_cursor`, first replays every stored event with a larger cursor (`0` = everything), then goes live without gaps or duplicates. Without it, live only. |
+| `events.unsubscribe` | `{subscription}` | `{ok}` | |
+| `events.read` | `{session, after_seq?, limit?}` | `{events, more}` | Paged replay of one session by `seq` (limit default 500, max 5000). |
+| `usage.get` | `{provider, account?}` | `{provider, account, limits?, reported_at?}` | Last-known usage windows (Claude reports them during turns). |
+| `stop_all` | – | `{stopped: SessionId[]}` | Interrupts every running turn and stops every CLI process. Sessions stay resumable. |
+| `daemon.status` | – | `DaemonStatus` | `version`, `protocol`, `pid`, `started_at`, `socket`, `data_dir`, `live_sessions`, `clients`, `cursor`. |
+
+### Errors
+
+Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to switch on.
+
+| code | reason | When |
+| --- | --- | --- |
+| -32700 | `parse_error` | The line is not JSON. |
+| -32601 | `method_not_found` | Unknown method. |
+| -32602 | `invalid_params` | Params do not match, or a decision the request does not accept (e.g. `allow` on a question). |
+| -32001 | `not_found` | Unknown session, request, provider or account. |
+| -32002 | `stale_request` | The request is not the pending one: already answered, withdrawn, or from a CLI process that is gone. **A late answer never lands on a newer dialog.** |
+| -32003 | `invalid_state` | E.g. `turn.start` on an `ended` session. |
+| -32004 | `failure` | A provider failure; `error.data.failure` is a `Failure`. |
+| -32005 | `not_implemented` | Planned, not built. |
+
+## Sessions
+
+```json
+{"id":"ses_01m9360rstezja9ay0zty5ntcn","provider":"claude","account":"default",
+ "native_id":"d89c779d-ea04-4038-aa0e-1939cc761b1e","cwd":"/private/tmp/auriga-e2e","model":"haiku",
+ "policy":{"mode":"ask"},"labels":{"consumer":"worklog","worklog.run_id":"r_42"},
+ "state":"done","title":"list files then create hello.txt",
+ "created_at":"2026-12-05T13:24:14.201Z","updated_at":"2026-12-05T13:24:31.402Z",
+ "turns":1,"pending_requests":0,"live":true,"last_cursor":61}
+```
+
+- `labels` are free-form; consumers filter on them (`session.list {labels}`). The `consumer` label
+  becomes the CLI's `CLAUDE_CODE_ENTRYPOINT`.
+- `live` says whether a CLI process runs right now. Processes stop after 5 min idle and the next turn
+  resumes them transparently (`--resume <native_id>`).
+- Ids: `ses_`, `turn_`, `req_` + 26 lowercase base32 chars, time-ordered. Item ids come from the
+  provider (`toolu_…`, `<message id>:<block>`) and are unique within a session; request items use the
+  request id.
+
+### States
+
+The five words frnk's sidebar uses:
+
+| state | meaning |
+| --- | --- |
+| `working` | A turn is running. |
+| `needs_you` | A turn waits on a request (approval or question). Requests never time out into a denial. |
+| `done` | The last turn completed. |
+| `idle` | No turn yet, or the last one was interrupted or failed. With `limited: {reset_at, window}`, the plan's usage window is exhausted (a limit is not a failure state). |
+| `ended` | Closed. `session.resume` reopens it. |
+
+### Policy
+
+```json
+{"mode":"auto_edits","allow_dirs":["/workspace/notes"],"network":true,"always_ask":["deploy"],"allow_api_keys":false}
+```
+
+| mode | Claude mapping | auriga answers by itself |
+| --- | --- | --- |
+| `ask` (default) | `--permission-mode default` | nothing |
+| `auto_edits` | `acceptEdits` | file edits inside `cwd` / `allow_dirs` |
+| `auto` | `auto` (the CLI's own classifier) | file edits inside `cwd` / `allow_dirs` |
+| `full` | `acceptEdits` | every approval except `always_ask` |
+
+- `always_ask`: command prefixes that are always asked, whatever the mode. auriga adds `git push`,
+  `gh pr create`, `gh pr merge`, `gh release create`, `gh issue create`, `npm publish`,
+  `cargo publish`. Claude gets them as `--settings {"permissions":{"ask":["Bash(git push:*)",…]}}`.
+- `allow_dirs` → `--add-dir`. `network: false` → `--disallowedTools WebFetch WebSearch`.
+- `allow_api_keys: false` (default) strips `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
+  `GOOGLE_API_KEY`, `XAI_API_KEY`, … and any `*_API_KEY` from the CLI's environment, so it runs on the
+  subscription. `providers.probe` reports `api_key_source` so a UI can say when a key is in use.
+- Requests answered by policy still appear (as `item.completed` with `answered_by: "policy"`) for the audit log.
+
+## Events
+
+Every event:
+
+| field | |
+| --- | --- |
+| `cursor` | Global, strictly increasing across all sessions. Persist it; pass it back as `after_cursor` on reconnect. |
+| `session` | Session id. |
+| `seq` | Per session, starts at 1, no gaps. |
+| `turn` | Turn id, when the event belongs to a turn. |
+| `at` | RFC 3339 UTC with milliseconds. |
+| `type` | One of the types below; the remaining fields depend on it. |
+
+| type | fields | |
+| --- | --- | --- |
+| `session.created` | `info: SessionInfo` | Always `seq` 1. |
+| `session.state` | `state`, `limited?` | |
+| `session.native` | `native_id`, `model?` | The provider's session id is known, or changed (lost resume). |
+| `session.notice` | `level` (`info`/`warning`/`error`), `code`, `message` | Codes: `resume_lost`, `idle_stopped`, `evicted`, `stopped`, `daemon_restarted`, `steered`, `api_retry`, `compacted`. |
+| `turn.started` | `input` | |
+| `item.started` | `item` | |
+| `item.delta` | `item_id`, `field` (`text` / `output`), `delta` | Append `delta` to the item's `text` (message, reasoning) or `output` (command, tool). |
+| `item.updated` | `item` | Full current value. |
+| `item.completed` | `item` | Final value. `usage` and `rate_limit` items arrive only as `item.completed`. |
+| `turn.terminal` | `status` (`completed`/`interrupted`/`failed`), `failure?`, `usage?` | Exactly one per started turn. A queued turn dropped by an interrupt gets one too, without a `turn.started` (`failure.class: cancelled`). |
+
+### Items
+
+Every item has `id`, `status` (`in_progress`, `completed`, `failed`, `declined`, `cancelled`),
+`parent?` (the subagent item it belongs to) and `kind`:
+
+| kind | fields | Claude source |
+| --- | --- | --- |
+| `message` | `text` | text blocks (streamed via `item.delta`) |
+| `reasoning` | `text` | thinking blocks; often empty (the model's thinking display is omitted) |
+| `command` | `command`, `cwd?`, `description?`, `output`, `exit_code?` | `Bash` |
+| `file_change` | `changes: [{path, kind: add/update/delete, diff?}]` | `Edit`, `MultiEdit`, `Write`, `NotebookEdit`; `diff` is unified, from claude's `structuredPatch` |
+| `tool` | `name`, `server?`, `input`, `output?` | everything else; MCP tools `mcp__server__tool` → `server`, `name` |
+| `web` | `action: search/fetch`, `query?`, `url?`, `output?` | `WebSearch`, `WebFetch` |
+| `plan` | `entries: [{text, status: pending/in_progress/completed}]` | `TodoWrite` |
+| `subagent` | `description?`, `agent_type?`, `output?` | `Task` / `Agent`; its items carry `parent` |
+| `request` | see below | `can_use_tool` control requests |
+| `usage` | `model?`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd?`, `duration_ms?` | `result`; `cost_usd` is the API-equivalent cost of this turn (nothing is billed per token on a subscription) |
+| `rate_limit` | `limit_status: allowed/warning/rejected`, `windows: [{window, status, used_percent?, reset_at?}]` | `rate_limit_event` |
+
+A tool the user denied completes with `status: "declined"`.
+
+### Requests
+
+A request is an item of kind `request`. It opens with `item.started` (`state: "pending"`) and closes
+with `item.completed` (`state: "answered"` or `"cancelled"`). While any is pending the session is
+`needs_you`.
+
+| field | |
+| --- | --- |
+| `request_id` | What `request.respond` takes. |
+| `state` | `pending`, `answered`, `cancelled`. |
+| `options` | The decisions it accepts. Approvals: `allow`, `allow_for_session`, `deny`, `deny_and_stop`. Questions: `answer`, `deny`, `deny_and_stop`. |
+| `request_kind` | `approval` or `question`. |
+| approval fields | `approval_kind` (`command`/`file`/`tool`/`network`), `title`, `detail?`, `tool_name`, `input`, `item_id?` (the tool item it gates), `blocked_path?`, `reason?` |
+| question fields | `questions: [{question, header?, options: [{label, description?}], multi_select, free_text}]`, `item_id?` |
+| `decision`, `answered_by` | Set once answered. `answered_by` is the client's `by`, `policy`, or `auriga` (withdrawn by an interrupt or restart). |
+
+### Decisions
+
+```json
+{"kind":"allow"}
+{"kind":"allow_for_session"}                      // the provider's suggestion, or the whole tool
+{"kind":"allow_for_session","rule":"Bash(npm test:*)"}
+{"kind":"deny","message":"Use the test fixtures instead."}
+{"kind":"deny_and_stop"}                           // denies and ends the turn (interrupted)
+{"kind":"answer","answers":{"Which color?":"Blue"}} // question text → label or free text
+```
+
+"For session" rules are always scoped to the running session: auriga rewrites claude's suggestions
+to `destination: "session"`, so nothing is written to the user's settings files.
+
+### Failures
+
+`turn.terminal.failure` and `error.data.failure`: `{class, message, retryable, reset_at?}`.
+
+| class | meaning | retryable |
+| --- | --- | --- |
+| `usage_limit` | The plan's window is exhausted; `reset_at` says when it reopens. The session goes `idle` with `limited`. | yes |
+| `auth` | Not signed in, or the sign-in expired. | no |
+| `not_installed` | The CLI is not on the login shell's PATH. | no |
+| `crashed` | The CLI exited unexpectedly (message carries the stderr tail). | yes |
+| `timeout` | The CLI did not answer (e.g. `initialize`). | yes |
+| `resume_lost` | The native session could not be resumed. auriga already started fresh with a summary (`session.notice` `resume_lost`); this class appears only if that also failed. | no |
+| `provider_error` | The provider reported an error. | yes |
+| `cancelled` | Stopped by the user or `stop_all`. | no |
+
+## Examples
+
+### Subscribe (with replay) and start a turn
+
+```json
+→ {"jsonrpc":"2.0","id":1,"method":"session.create","params":{"provider":"claude","cwd":"/private/tmp/auriga-e2e","model":"haiku","policy":{"mode":"ask"},"labels":{"consumer":"worklog"}}}
+← {"jsonrpc":"2.0","id":1,"result":{"session":{"id":"ses_01m9360rstezja9ay0zty5ntcn","state":"idle","live":false,"last_cursor":1,…}}}
+→ {"jsonrpc":"2.0","id":2,"method":"events.subscribe","params":{"filter":{"sessions":["ses_01m9360rstezja9ay0zty5ntcn"]},"after_cursor":0}}
+← {"jsonrpc":"2.0","id":2,"result":{"subscription":"sub_1","cursor":1}}
+← {"jsonrpc":"2.0","method":"event","params":{"subscription":"sub_1","event":{"cursor":1,"session":"ses_01m9360rstezja9ay0zty5ntcn","seq":1,"at":"2026-12-05T13:24:14.201Z","type":"session.created","info":{…}}}}
+→ {"jsonrpc":"2.0","id":3,"method":"turn.start","params":{"session":"ses_01m9360rstezja9ay0zty5ntcn","input":{"text":"In five words or fewer: which file did you edit?"}}}
+← {"jsonrpc":"2.0","id":3,"result":{"turn":"turn_01m936391wedcrjs6wk5zmn717","queued":false}}
+```
+
+### A streamed turn
+
+The events below are recorded from a real session (claude 2.1.322, haiku); `session` and `at` are
+omitted for width.
+
+```json
+{"cursor":122,"seq":122,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"turn.started","input":{"text":"In five words or fewer: which file did you edit?"}}
+{"cursor":123,"seq":123,"type":"session.state","state":"working"}
+{"cursor":124,"seq":124,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.started","item":{"id":"msg_011ChietaR7qiqtsKtAXYKPd:0","status":"in_progress","kind":"message","text":""}}
+{"cursor":125,"seq":125,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.delta","item_id":"msg_011ChietaR7qiqtsKtAXYKPd:0","field":"text","delta":"h"}
+{"cursor":126,"seq":126,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.delta","item_id":"msg_011ChietaR7qiqtsKtAXYKPd:0","field":"text","delta":"ello.txt,"}
+{"cursor":127,"seq":127,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.delta","item_id":"msg_011ChietaR7qiqtsKtAXYKPd:0","field":"text","delta":" in /private/tmp/"}
+{"cursor":128,"seq":128,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.delta","item_id":"msg_011ChietaR7qiqtsKtAXYKPd:0","field":"text","delta":"auriga-e2e."}
+{"cursor":129,"seq":129,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.completed","item":{"id":"msg_011ChietaR7qiqtsKtAXYKPd:0","status":"completed","kind":"message","text":"hello.txt, in /private/tmp/auriga-e2e."}}
+{"cursor":130,"seq":130,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.completed","item":{"id":"rl_5d8f761f-…","status":"completed","kind":"rate_limit","limit_status":"allowed","windows":[{"window":"seven_day","status":"allowed","used_percent":52.0,"reset_at":"2026-12-07T07:00:00.000Z"}]}}
+{"cursor":131,"seq":131,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.completed","item":{"id":"usage_aabdddc2-…","status":"completed","kind":"usage","model":"claude-haiku-5-5","input_tokens":6,"output_tokens":24,"cache_read_tokens":…,"cache_write_tokens":…,"cost_usd":0.0047,"duration_ms":…}}
+{"cursor":132,"seq":132,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"turn.terminal","status":"completed","usage":{…}}
+{"cursor":133,"seq":133,"type":"session.state","state":"done"}
+```
+
+### An approval round trip
+
+```json
+← {"cursor":68,"seq":68,"turn":"turn_01m9361f9ge0pa3z39gf51wsek","type":"item.started","item":{"id":"toolu_01H9TK4yhqV2pQfbxoq2xTzD","status":"in_progress","kind":"file_change","changes":[{"path":"/private/tmp/auriga-e2e/hello.txt","kind":"update","diff":"-hello\n+hello auriga\n"}]}}
+← {"cursor":69,"seq":69,"turn":"turn_01m9361f9ge0pa3z39gf51wsek","type":"item.started","item":{"id":"req_01m9361jsjetyr1fd50dzs9dgv","status":"in_progress","kind":"request","request_id":"req_01m9361jsjetyr1fd50dzs9dgv","state":"pending","options":["allow","allow_for_session","deny","deny_and_stop"],"request_kind":"approval","approval_kind":"file","title":"Edit /private/tmp/auriga-e2e/hello.txt","detail":"hello.txt","tool_name":"Edit","input":{"file_path":"/private/tmp/auriga-e2e/hello.txt","old_string":"hello","new_string":"hello auriga","replace_all":false},"item_id":"toolu_01H9TK4yhqV2pQfbxoq2xTzD"}}
+← {"cursor":70,"seq":70,"type":"session.state","state":"needs_you"}
+→ {"jsonrpc":"2.0","id":7,"method":"request.respond","params":{"request_id":"req_01m9361jsjetyr1fd50dzs9dgv","decision":{"kind":"allow"},"by":"worklog"}}
+← {"jsonrpc":"2.0","id":7,"result":{"request":{"request_id":"req_01m9361jsjetyr1fd50dzs9dgv","state":"answered","decision":{"kind":"allow"},"answered_by":"worklog",…}}}
+← {"cursor":71,"seq":71,"turn":"turn_01m9361f9ge0pa3z39gf51wsek","type":"item.completed","item":{"id":"req_01m9361jsjetyr1fd50dzs9dgv","status":"completed","kind":"request","state":"answered","decision":{"kind":"allow"},"answered_by":"worklog",…}}
+← {"cursor":72,"seq":72,"type":"session.state","state":"working"}
+← {"cursor":73,"seq":73,"turn":"turn_01m9361f9ge0pa3z39gf51wsek","type":"item.completed","item":{"id":"toolu_01H9TK4yhqV2pQfbxoq2xTzD","status":"completed","kind":"file_change","changes":[{"path":"/private/tmp/auriga-e2e/hello.txt","kind":"update","diff":"@@ -1,1 +1,1 @@\n-hello\n+hello auriga\n"}]}}
+→ {"jsonrpc":"2.0","id":8,"method":"request.respond","params":{"request_id":"req_01m9361jsjetyr1fd50dzs9dgv","decision":{"kind":"deny"}}}
+← {"jsonrpc":"2.0","id":8,"error":{"code":-32002,"message":"stale request: request req_01m9361jsjetyr1fd50dzs9dgv is already answered","data":{"reason":"stale_request"}}}
+```
+
+### Reconnect
+
+Persist the last `cursor` you processed. On reconnect, `events.subscribe` with `after_cursor` set to
+it: stored events after it arrive first, in order, then live ones, with no gap and no duplicate. A
+UI that was not attached while a request opened sees it on replay and in `session.get().pending`.
+
+## Lifecycle notes
+
+- **Idle stop.** A process idle for 5 min (`aurigad --idle-timeout`) is stopped (`session.notice
+  idle_stopped`, `live: false`); the next turn resumes it with `--resume <native_id>`.
+- **Lost resume.** If the CLI says "No conversation found", auriga starts a fresh native session,
+  prepends a summary of the recorded turns to the next input, and emits `session.notice resume_lost`
+  (`warning`) plus `session.native` with the new id. Never silent.
+- **Daemon restart.** Children die with the daemon. On start, sessions that were `working` or
+  `needs_you` get their open turn ended (`interrupted`, `failure.class: crashed`), their pending
+  requests withdrawn, a `daemon_restarted` notice and state `idle`. Every session resumes on its next turn.
+- **Usage limit.** `turn.terminal` `failed` with `usage_limit` and `reset_at`; the session becomes
+  `idle` with `limited`.

@@ -811,6 +811,7 @@ async fn follow(
             queue.pop_front();
         }
         if let Some(front) = queue.front()
+            && answers.is_some()
             && prompted.as_ref() != Some(&front.request_id)
         {
             if last_rendered.as_ref() != Some(&front.request_id) {
