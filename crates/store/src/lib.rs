@@ -347,7 +347,9 @@ impl Store {
     pub fn max_cursor(&self) -> Result<u64> {
         Ok(self
             .conn
-            .query_row("SELECT COALESCE(MAX(cursor), 0) FROM events", [], |r| r.get(0))?)
+            .query_row("SELECT COALESCE(MAX(cursor), 0) FROM events", [], |r| {
+                r.get(0)
+            })?)
     }
 
     /// Events with `after < cursor <= upto`, optionally only for `sessions`, in cursor order.
@@ -366,7 +368,14 @@ impl Store {
         // Page through so a session filter does not starve the limit.
         loop {
             let rows: Vec<Event> = stmt
-                .query_map(params![last.min(i64::MAX as u64) as i64, upto.min(i64::MAX as u64) as i64, limit as i64], event_from_row)?
+                .query_map(
+                    params![
+                        last.min(i64::MAX as u64) as i64,
+                        upto.min(i64::MAX as u64) as i64,
+                        limit as i64
+                    ],
+                    event_from_row,
+                )?
                 .collect::<std::result::Result<Vec<_>, _>>()?
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
@@ -396,7 +405,14 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT cursor, session_id, seq, turn_id, at, body FROM events WHERE session_id = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![session.as_str(), after_seq.min(i64::MAX as u64) as i64, limit as i64], event_from_row)?;
+        let rows = stmt.query_map(
+            params![
+                session.as_str(),
+                after_seq.min(i64::MAX as u64) as i64,
+                limit as i64
+            ],
+            event_from_row,
+        )?;
         rows.map(|r| r?).collect()
     }
 
@@ -416,7 +432,9 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let Some((body, at)) = row else { return Ok(None) };
+        let Some((body, at)) = row else {
+            return Ok(None);
+        };
         match serde_json::from_str::<EventBody>(&body)? {
             EventBody::ItemCompleted { item }
             | EventBody::ItemStarted { item }
@@ -497,7 +515,11 @@ impl Store {
     pub fn add_account(&self, a: &Account) -> Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO accounts (provider, id, dir) VALUES (?1, ?2, ?3)",
-            params![a.provider.as_str(), a.id.as_str(), a.dir.clone().unwrap_or_default()],
+            params![
+                a.provider.as_str(),
+                a.id.as_str(),
+                a.dir.clone().unwrap_or_default()
+            ],
         )?;
         Ok(())
     }
@@ -646,9 +668,15 @@ mod tests {
             code: "t".into(),
             message: m.into(),
         };
-        let e1 = st.append_event(&"a".into(), None, "t", notice("1")).unwrap();
-        let e2 = st.append_event(&"b".into(), None, "t", notice("2")).unwrap();
-        let e3 = st.append_event(&"a".into(), None, "t", notice("3")).unwrap();
+        let e1 = st
+            .append_event(&"a".into(), None, "t", notice("1"))
+            .unwrap();
+        let e2 = st
+            .append_event(&"b".into(), None, "t", notice("2"))
+            .unwrap();
+        let e3 = st
+            .append_event(&"a".into(), None, "t", notice("3"))
+            .unwrap();
         assert_eq!((e1.seq, e2.seq, e3.seq), (1, 1, 2));
         assert!(e1.cursor < e2.cursor && e2.cursor < e3.cursor);
         assert_eq!(st.max_cursor().unwrap(), e3.cursor);
@@ -656,7 +684,10 @@ mod tests {
         assert_eq!(a.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
         let after = st.events_between(e1.cursor, u64::MAX, &[], 10).unwrap();
         assert_eq!(after.len(), 2);
-        assert_eq!(st.session_events(&"a".into(), 1, 10).unwrap()[0].cursor, e3.cursor);
+        assert_eq!(
+            st.session_events(&"a".into(), 1, 10).unwrap()[0].cursor,
+            e3.cursor
+        );
         let info = st.get_session(&"a".into()).unwrap().unwrap();
         assert_eq!(info.last_cursor, e3.cursor);
     }
@@ -668,7 +699,8 @@ mod tests {
         let mut b = session("b");
         b.labels.insert("consumer".into(), "worklog".into());
         st.insert_session(&b).unwrap();
-        st.set_session_state(&"b".into(), SessionState::NeedsYou, None, "t").unwrap();
+        st.set_session_state(&"b".into(), SessionState::NeedsYou, None, "t")
+            .unwrap();
         let f = SessionListParams {
             labels: BTreeMap::from([("consumer".into(), "worklog".into())]),
             ..Default::default()
@@ -702,7 +734,8 @@ mod tests {
             decision: None,
             answered_by: None,
         };
-        st.insert_request(&"a".into(), None, "native-1", 3, &req, "t").unwrap();
+        st.insert_request(&"a".into(), None, "native-1", 3, &req, "t")
+            .unwrap();
         assert_eq!(st.pending_requests(&"a".into()).unwrap().len(), 1);
         req.state = RequestState::Answered;
         req.decision = Some(Decision::Allow);

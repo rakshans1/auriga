@@ -42,7 +42,10 @@ impl Decision {
     }
 
     pub fn is_allow(&self) -> bool {
-        matches!(self, Self::Allow | Self::AllowForSession { .. } | Self::Answer { .. })
+        matches!(
+            self,
+            Self::Allow | Self::AllowForSession { .. } | Self::Answer { .. }
+        )
     }
 }
 

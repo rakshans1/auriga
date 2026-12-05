@@ -62,10 +62,7 @@ pub fn protocol_schema() -> Value {
         StopAllResult,
         DaemonStatus,
     );
-    let defs: Map<String, Value> = generator
-        .take_definitions(true)
-        .into_iter()
-        .collect();
+    let defs: Map<String, Value> = generator.take_definitions(true).into_iter().collect();
     let methods: Vec<Value> = METHODS
         .iter()
         .map(|(name, params, result, doc)| {
