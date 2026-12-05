@@ -1,0 +1,7 @@
+/target/
+/.direnv/
+/.worktrees/
+*.db
+*.db-*
+.env
+.env.*
