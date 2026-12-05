@@ -62,6 +62,7 @@ impl Harness {
                 effort: None,
                 policy: Policy::with_mode(mode),
                 labels: Default::default(),
+                env: Default::default(),
                 input: None,
             })
             .await

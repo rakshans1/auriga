@@ -164,7 +164,9 @@ impl SessionManager {
     pub async fn probe(&self, provider: &ProviderId, account: Option<&AccountId>) -> Result<Probe> {
         let driver = self.inner.driver(provider)?;
         let account = self.inner.account(provider, account)?;
-        let env = self.inner.child_env(&self.inner.cfg.consumer, false);
+        let env = self
+            .inner
+            .child_env(&self.inner.cfg.consumer, false, &BTreeMap::new());
         let mut probe = match driver
             .probe(ProbeSpec {
                 account: account.clone(),
@@ -256,6 +258,7 @@ impl SessionManager {
             effort: p.effort,
             policy: p.policy,
             labels: p.labels,
+            env: p.env,
             state: SessionState::Idle,
             limited: None,
             title: None,
@@ -484,7 +487,12 @@ impl Inner {
             .clone())
     }
 
-    fn child_env(&self, consumer: &str, allow_api_keys: bool) -> BTreeMap<String, String> {
+    fn child_env(
+        &self,
+        consumer: &str,
+        allow_api_keys: bool,
+        extra: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
         let base = self
             .cfg
             .base_env
@@ -496,7 +504,11 @@ impl Inner {
                 consumer: consumer.to_owned(),
                 allow_api_keys,
                 path: Some(self.path.clone()),
-                extra: vec![],
+                extra: extra
+                    .iter()
+                    .filter(|(k, _)| allow_api_keys || !env::is_api_key_var(k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
             },
         )
     }
@@ -746,7 +758,7 @@ impl Inner {
             policy: policy::effective(&info.policy),
             account,
             resume: info.native_id.clone(),
-            env: self.child_env(&consumer, info.policy.allow_api_keys),
+            env: self.child_env(&consumer, info.policy.allow_api_keys, &info.env),
         };
         let opened = match driver.open(spec.clone()).await {
             Ok(o) => o,

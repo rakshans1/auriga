@@ -2174,6 +2174,13 @@
             "null"
           ]
         },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra environment variables for this session's CLI, set after auriga's own (an API-key\nvariable is dropped unless the policy allows keys). Kept for resumes.",
+          "type": "object"
+        },
         "input": {
           "anyOf": [
             {
@@ -2275,6 +2282,13 @@
             "string",
             "null"
           ]
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Extra environment variables for the session's CLI (`session.create {env}`).",
+          "type": "object"
         },
         "id": {
           "$ref": "#/$defs/SessionId"

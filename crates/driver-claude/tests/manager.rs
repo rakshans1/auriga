@@ -60,6 +60,7 @@ impl Harness {
                 effort: None,
                 policy: Policy::with_mode(mode),
                 labels: [("consumer".to_string(), "test".to_string())].into(),
+                env: Default::default(),
                 input: None,
             })
             .await
@@ -356,6 +357,57 @@ async fn questions_take_answers_only() {
 }
 
 #[tokio::test]
+async fn session_env_reaches_the_cli_and_is_kept() {
+    let h = harness(&[]).await;
+    let env_log = h.work.parent().unwrap().join("env.log");
+    let created = h
+        .mgr
+        .create_session(SessionCreateParams {
+            provider: "claude".into(),
+            account: None,
+            cwd: h.work.display().to_string(),
+            model: None,
+            effort: None,
+            policy: Policy::with_mode(PolicyMode::Ask),
+            labels: [("consumer".to_string(), "test".to_string())].into(),
+            env: [
+                ("WORKLOG_RUN_ID".to_string(), "run_1".to_string()),
+                (
+                    "FAKE_CLAUDE_ENV_LOG".to_string(),
+                    env_log.display().to_string(),
+                ),
+                ("SOME_API_KEY".to_string(), "dropped".to_string()),
+            ]
+            .into(),
+            input: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.session.env["WORKLOG_RUN_ID"], "run_1");
+    let id = created.session.id;
+    let (_, mut rx) = h
+        .mgr
+        .subscribe(
+            EventFilter {
+                sessions: vec![id.clone()],
+                types: vec![],
+            },
+            Some(0),
+        )
+        .unwrap();
+    let mut seen = Vec::new();
+    h.mgr.start_turn(&id, Input::text("hi")).await.unwrap();
+    until(&mut rx, &mut seen, is_terminal).await;
+    let vars = std::fs::read_to_string(&env_log).unwrap();
+    assert!(vars.lines().any(|l| l == "WORKLOG_RUN_ID=run_1"));
+    assert!(!vars.contains("SOME_API_KEY"));
+    assert_eq!(
+        h.mgr.get_session(&id).unwrap().session.env["WORKLOG_RUN_ID"],
+        "run_1"
+    );
+}
+
+#[tokio::test]
 async fn full_policy_answers_by_itself() {
     let h = harness(&[]).await;
     let (id, mut rx) = h.session(PolicyMode::Full).await;
@@ -509,6 +561,7 @@ async fn probe_and_missing_binary() {
             effort: None,
             policy: Policy::ask(),
             labels: Default::default(),
+            env: Default::default(),
             input: Some(Input::text("hi")),
         })
         .await

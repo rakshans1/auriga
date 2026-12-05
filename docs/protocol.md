@@ -30,7 +30,7 @@ the Rust types disagree, the types win and this page is a bug.
 | `providers.probe` | `{provider, account?}` | `Probe` | Signed in? `plan`, `email`, `organization`, `api_key_source` (`none` = subscription), `models`, last-known `limits`. **Spends no model tokens** (Claude: the `initialize` handshake only). |
 | `accounts.list` | `{provider?}` | `{accounts: Account[]}` | `default` per provider plus added config dirs. |
 | `accounts.add` | `{provider, id, dir}` | `Account` | Another sign-in via `CLAUDE_CONFIG_DIR` (Codex: `CODEX_HOME`). |
-| `session.create` | `{provider, cwd, account?, model?, effort?, policy?, labels?, input?}` | `{session: SessionInfo, turn?}` | Creates a session (state `idle`). With `input`, starts the first turn. `cwd` must be an existing absolute directory. |
+| `session.create` | `{provider, cwd, account?, model?, effort?, policy?, labels?, env?, input?}` | `{session: SessionInfo, turn?}` | Creates a session (state `idle`). With `input`, starts the first turn. `cwd` must be an existing absolute directory. |
 | `session.resume` | `{session}` | `SessionInfo` | Reopens an `ended` session (to `idle`). The CLI process starts lazily on the next turn. |
 | `session.list` | `{provider?, states?, labels?, limit?}` | `{sessions: SessionInfo[]}` | Newest first. Every given label must match. |
 | `session.get` | `{session}` | `{session: SessionInfo, pending: Request[]}` | One session and its pending requests. |
@@ -75,6 +75,9 @@ Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to
 
 - `labels` are free-form; consumers filter on them (`session.list {labels}`). The `consumer` label
   becomes the CLI's `CLAUDE_CODE_ENTRYPOINT`.
+- `env` (optional, `session.create {env}`) adds environment variables to this session's CLI, set
+  after auriga's own and kept for resumes; an API-key variable is dropped unless
+  `policy.allow_api_keys`. A consumer uses it to tell the agent which of its runs it is in.
 - `live` says whether a CLI process runs right now. Processes stop after 5 min idle and the next turn
   resumes them transparently (`--resume <native_id>`).
 - Ids: `ses_`, `turn_`, `req_` + 26 lowercase base32 chars, time-ordered. Item ids come from the

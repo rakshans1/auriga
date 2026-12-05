@@ -373,6 +373,10 @@ pub struct SessionCreateParams {
     pub policy: Policy,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Extra environment variables for this session's CLI, set after auriga's own (an API-key
+    /// variable is dropped unless the policy allows keys). Kept for resumes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     /// Start the first turn right away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Input>,

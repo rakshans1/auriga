@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     effort TEXT,
     policy TEXT NOT NULL,
     labels TEXT NOT NULL,
+    env TEXT,
     state TEXT NOT NULL,
     limited TEXT,
     title TEXT,
@@ -124,6 +125,15 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        // Stores made before per-session env.
+        let has_env: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'env'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_env == 0 {
+            conn.execute_batch("ALTER TABLE sessions ADD COLUMN env TEXT")?;
+        }
         conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
@@ -135,8 +145,8 @@ impl Store {
 
     pub fn insert_session(&self, s: &SessionInfo) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO sessions (id, provider, account, native_id, cwd, model, effort, policy, labels, state, limited, title, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO sessions (id, provider, account, native_id, cwd, model, effort, policy, labels, state, limited, title, created_at, updated_at, env)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 s.id.as_str(),
                 s.provider.as_str(),
@@ -152,6 +162,9 @@ impl Store {
                 s.title,
                 s.created_at,
                 s.updated_at,
+                (!s.env.is_empty())
+                    .then(|| serde_json::to_string(&s.env))
+                    .transpose()?,
             ],
         )?;
         Ok(())
@@ -555,7 +568,8 @@ impl Store {
 const SESSION_SELECT: &str = "SELECT s.id, s.provider, s.account, s.native_id, s.cwd, s.model, s.effort, s.policy, s.labels, s.state, s.limited, s.title, s.created_at, s.updated_at,
     (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
     (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id AND r.state = 'pending'),
-    (SELECT COALESCE(MAX(cursor), 0) FROM events e WHERE e.session_id = s.id)
+    (SELECT COALESCE(MAX(cursor), 0) FROM events e WHERE e.session_id = s.id),
+    s.env
     FROM sessions s";
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInfo>> {
@@ -563,6 +577,7 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
     let labels: String = r.get(8)?;
     let state: String = r.get(9)?;
     let limited: Option<String> = r.get(10)?;
+    let env: Option<String> = r.get(17)?;
     let build = || -> Result<SessionInfo> {
         Ok(SessionInfo {
             id: SessionId(r.get(0)?),
@@ -574,6 +589,11 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
             effort: r.get(6)?,
             policy: serde_json::from_str(&policy)?,
             labels: serde_json::from_str(&labels)?,
+            env: env
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default(),
             state: SessionState::parse(&state).unwrap_or(SessionState::Idle),
             limited: limited.as_deref().map(serde_json::from_str).transpose()?,
             title: r.get(11)?,
@@ -645,6 +665,7 @@ mod tests {
             effort: None,
             policy: Policy::ask(),
             labels: BTreeMap::from([("consumer".into(), "test".into())]),
+            env: BTreeMap::new(),
             state: SessionState::Idle,
             limited: None,
             title: None,

@@ -177,6 +177,9 @@ pub struct SessionInfo {
     pub policy: Policy,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Extra environment variables for the session's CLI (`session.create {env}`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     pub state: SessionState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limited: Option<Limited>,

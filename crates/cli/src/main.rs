@@ -317,6 +317,7 @@ async fn command(c: &mut Client, cmd: Cmd, json: bool) -> Result<ExitCode> {
                             ..Policy::default()
                         },
                         labels,
+                        env: Default::default(),
                         input: None,
                     },
                 )

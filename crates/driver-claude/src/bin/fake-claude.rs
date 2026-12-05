@@ -278,6 +278,11 @@ fn main() {
     if let Ok(argv) = std::env::var("FAKE_CLAUDE_ARGV_LOG") {
         let _ = std::fs::write(argv, args.join("\n"));
     }
+    if let Ok(path) = std::env::var("FAKE_CLAUDE_ENV_LOG") {
+        let mut vars: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+        vars.sort();
+        let _ = std::fs::write(path, vars.join("\n"));
+    }
     while let Some(m) = f.next(None) {
         match m["type"].as_str() {
             Some("control_request") => {

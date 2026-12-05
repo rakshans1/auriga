@@ -119,6 +119,7 @@ fn flattened_fields_never_collide() {
         effort: None,
         policy: Policy::default(),
         labels: Default::default(),
+        env: Default::default(),
         state: SessionState::Idle,
         limited: None,
         title: None,
