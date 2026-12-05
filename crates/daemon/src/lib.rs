@@ -57,7 +57,13 @@ pub fn drivers() -> Vec<Arc<dyn auriga_core::Driver>> {
         Some(b) => ClaudeDriver::with_bin(PathBuf::from(b)),
         None => ClaudeDriver::new(),
     };
-    vec![Arc::new(claude)]
+    let mut drivers: Vec<Arc<dyn auriga_core::Driver>> = vec![Arc::new(claude)];
+    drivers.extend(
+        auriga_driver_acp::AcpDriver::all()
+            .into_iter()
+            .map(|d| Arc::new(d) as Arc<dyn auriga_core::Driver>),
+    );
+    drivers
 }
 
 /// Start the manager and serve until a signal (or stdin EOF in stdio mode).

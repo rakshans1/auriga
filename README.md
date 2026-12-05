@@ -5,8 +5,8 @@ gives every UI one protocol to build on: start a session, stream its turn as typ
 approvals and questions, interrupt, resume, read plan limits, and reconnect without losing anything.
 
 It starts the official CLI unmodified, never reads its credential files and never calls a model API
-itself. Claude is supported today; Codex (`codex app-server`) and ACP agents (agy, grok, opencode,
-Gemini CLI) are next. The first consumer is Worklog (a macOS app talking to `aurigad` over JSON-RPC); frnk follows.
+itself. Claude and ACP agents (agy, grok; opencode and Gemini CLI untested) are supported today;
+Codex (`codex app-server`) is next. The first consumer is Worklog (a macOS app talking to `aurigad` over JSON-RPC); frnk follows.
 
 Abridged from a real run (claude 2.1.322, haiku):
 
@@ -75,6 +75,7 @@ Details and example JSON: [docs/protocol.md](docs/protocol.md).
 just build                                   # target/release/{auriga,aurigad}
 auriga providers                             # installed CLIs
 auriga probe claude                          # signed in? plan? (no tokens spent)
+auriga run grok "create hello.txt" --cwd /tmp/x   # agy, grok, opencode, gemini = acp:<name>
 auriga run claude "fix the failing test" --cwd ~/code/app --policy auto_edits
 auriga ls                                    # sessions and their states
 auriga attach ses_01m93…                     # replay + follow from another terminal; answer requests
@@ -85,7 +86,8 @@ auriga stop ses_01m93… | auriga stop-all
 
 Every command takes `--json`. `auriga` starts `aurigad` in the background when nothing answers on
 `~/.auriga/aurigad.sock`; `just serve` runs it in the foreground. `$AURIGA_HOME` moves the data dir
-and socket; `$AURIGA_CLAUDE_BIN` points at a specific claude binary. In `run`/`send`, Ctrl-C
+and socket; `$AURIGA_CLAUDE_BIN` (and `$AURIGA_AGY_BIN`, `$AURIGA_GROK_BIN`, …) point at a
+specific binary. In `run`/`send`, Ctrl-C
 interrupts the turn and a second Ctrl-C detaches (the session keeps running in the daemon).
 
 ## Develop
@@ -96,5 +98,6 @@ just schema    # regenerate schema/auriga.schema.json (a test fails when it is s
 ```
 
 Parsers are pure and tested against recordings in `fixtures/<cli>/<version>/`; the session runtime
-is tested against `fake-claude`, a binary that speaks claude's stream-json and control protocol.
+is tested against `fake-claude` and `fake-acp`, binaries that speak each CLI's protocol. ACP
+details and per-agent quirks: [docs/acp.md](docs/acp.md).
 See [AGENTS.md](AGENTS.md) for conventions and the plan in `thoughts/plans/`.

@@ -187,11 +187,14 @@ impl SessionManager {
                 failure: Some(f),
             },
         };
-        probe.limits = self
-            .inner
-            .store()
-            .latest_rate_limit(provider, &account.id)?
-            .map(|(r, _)| r);
+        // A driver that reads limits without a turn (agy /usage) reports them fresh.
+        if probe.limits.is_none() {
+            probe.limits = self
+                .inner
+                .store()
+                .latest_rate_limit(provider, &account.id)?
+                .map(|(r, _)| r);
+        }
         Ok(probe)
     }
 
