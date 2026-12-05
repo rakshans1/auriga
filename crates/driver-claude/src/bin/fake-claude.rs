@@ -1,0 +1,297 @@
+//! A stand-in for `claude -p --input-format stream-json …` used by tests. It speaks the same
+//! stream-json and control protocol shapes as claude 2.1.322 (see fixtures/claude/2.1.322)
+//! and behaves according to keywords in the user's message:
+//!
+//! - `approve`: asks permission for a Write; on allow writes `hello.txt` in cwd.
+//! - `slow`: streams text slowly until interrupted.
+//! - `ask`: asks an AskUserQuestion question and echoes the answer.
+//! - anything else: replies `echo: <text>`.
+//!
+//! `--resume <id>` with `FAKE_CLAUDE_LOSE_RESUME=1` fails like a missing conversation.
+//! `FAKE_CLAUDE_LOG=<file>` appends every stdin line.
+
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::Duration;
+
+struct Fake {
+    session: String,
+    rx: Receiver<Value>,
+    n: u64,
+    log: Option<std::fs::File>,
+}
+
+fn out(v: Value) {
+    let mut o = std::io::stdout().lock();
+    let _ = writeln!(o, "{v}");
+    let _ = o.flush();
+}
+
+impl Fake {
+    fn uuid(&mut self) -> String {
+        self.n += 1;
+        format!("00000000-0000-4000-8000-{:012}", self.n)
+    }
+
+    fn next(&mut self, timeout: Option<Duration>) -> Option<Value> {
+        let v = match timeout {
+            Some(t) => match self.rx.recv_timeout(t) {
+                Ok(v) => v,
+                Err(RecvTimeoutError::Timeout) => return Some(Value::Null),
+                Err(RecvTimeoutError::Disconnected) => return None,
+            },
+            None => self.rx.recv().ok()?,
+        };
+        if let Some(f) = &mut self.log {
+            let _ = writeln!(f, "{v}");
+        }
+        Some(v)
+    }
+
+    fn control_ok(&self, id: &str, response: Value) {
+        out(
+            json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}),
+        );
+    }
+
+    /// Handle a control request that is not a permission answer. Returns true on interrupt.
+    fn control(&mut self, m: &Value) -> bool {
+        let id = m["request_id"].as_str().unwrap_or_default().to_owned();
+        match m["request"]["subtype"].as_str() {
+            Some("initialize") => self.control_ok(
+                &id,
+                json!({"account":{"email":"fake@example.com","subscriptionType":"Fake Max","apiProvider":"firstParty"},
+                       "models":[{"value":"default"},{"value":"haiku"}],"claude_code_version":"0.0.0-fake"}),
+            ),
+            Some("interrupt") => {
+                self.control_ok(&id, json!({"still_queued":[]}));
+                return true;
+            }
+            Some("set_permission_mode") => {
+                self.control_ok(&id, json!({"mode": m["request"]["mode"]}))
+            }
+            _ => out(json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"unsupported"}})),
+        }
+        false
+    }
+
+    fn init(&mut self) {
+        let u = self.uuid();
+        out(
+            json!({"type":"system","subtype":"init","cwd":".","session_id":self.session,"model":"fake-model","permissionMode":"default","apiKeySource":"none","claude_code_version":"0.0.0-fake","uuid":u}),
+        );
+    }
+
+    fn text(&mut self, msg: &str, text: &str) {
+        let s = &self.session;
+        out(
+            json!({"type":"stream_event","event":{"type":"message_start","message":{"id":msg,"content":[]}},"session_id":s,"parent_tool_use_id":null,"api_message_id":msg}),
+        );
+        out(
+            json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"session_id":s,"parent_tool_use_id":null,"api_message_id":msg}),
+        );
+        out(
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}},"session_id":s,"parent_tool_use_id":null,"api_message_id":msg}),
+        );
+        out(
+            json!({"type":"stream_event","event":{"type":"content_block_stop","index":0},"session_id":s,"parent_tool_use_id":null,"api_message_id":msg}),
+        );
+        out(
+            json!({"type":"assistant","message":{"id":msg,"role":"assistant","content":[{"type":"text","text":text}]},"parent_tool_use_id":null,"session_id":s}),
+        );
+    }
+
+    fn result(&mut self, uuid: &str, ok: bool, reason: &str, text: &str) {
+        let u = self.uuid();
+        let mut r = json!({"type":"result","subtype": if ok {"success"} else {"error_during_execution"},"is_error":!ok,
+            "duration_ms":5,"num_turns":1,"stop_reason":"end_turn","session_id":self.session,"total_cost_usd":0.001,
+            "usage":{"input_tokens":3,"output_tokens":4,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},
+            "modelUsage":{"fake-model":{}},"permission_denials":[],"terminal_reason":reason,"uuid":u,"user_message_uuid":uuid});
+        if ok {
+            r["result"] = json!(text);
+        } else {
+            r["errors"] = json!([text]);
+        }
+        out(r);
+    }
+
+    /// Ask permission and wait for the answer. Returns the response, or None on interrupt/EOF.
+    fn ask(&mut self, tool: &str, tool_id: &str, input: Value) -> Option<Value> {
+        let rid = format!("perm-{}", self.uuid());
+        out(
+            json!({"type":"control_request","request_id":rid,"request":{"subtype":"can_use_tool","tool_name":tool,"display_name":tool,
+            "input":input,"permission_suggestions":[{"type":"setMode","mode":"acceptEdits","destination":"session"}],"tool_use_id":tool_id}}),
+        );
+        loop {
+            let m = self.next(None)?;
+            match m["type"].as_str() {
+                Some("control_response") if m["response"]["request_id"] == json!(rid) => {
+                    return Some(m["response"]["response"].clone());
+                }
+                Some("control_request") => {
+                    if self.control(&m) {
+                        out(json!({"type":"control_cancel_request","request_id":rid}));
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn turn(&mut self, text: &str, uuid: &str) {
+        self.init();
+        let s = self.session.clone();
+        if text.contains("approve") {
+            let tool_id = format!("toolu_{}", self.n);
+            let path = std::env::current_dir().unwrap().join("hello.txt");
+            let input = json!({"file_path": path, "content": "hi"});
+            out(
+                json!({"type":"assistant","message":{"id":"msg_tool","role":"assistant","content":[{"type":"tool_use","id":tool_id,"name":"Write","input":input}]},"parent_tool_use_id":null,"session_id":s}),
+            );
+            let Some(resp) = self.ask("Write", &tool_id, input) else {
+                self.result(uuid, false, "aborted_tools", "interrupted");
+                return;
+            };
+            if resp["behavior"] == "allow" {
+                std::fs::write(&path, "hi").unwrap();
+                out(
+                    json!({"type":"user","message":{"role":"user","content":[{"tool_use_id":tool_id,"type":"tool_result","content":"File created successfully"}]},"parent_tool_use_id":null,"session_id":s,
+                    "tool_use_result":{"type":"create","filePath":path,"content":"hi","structuredPatch":[]}}),
+                );
+                self.text("msg_done", "created hello.txt");
+                self.result(uuid, true, "completed", "created hello.txt");
+            } else {
+                let msg = resp["message"].as_str().unwrap_or("denied").to_owned();
+                out(
+                    json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":msg,"is_error":true,"tool_use_id":tool_id}]},"parent_tool_use_id":null,"session_id":s}),
+                );
+                if resp["interrupt"] == json!(true) {
+                    self.result(
+                        uuid,
+                        false,
+                        "aborted_tools",
+                        "[ede_diagnostic] result_type=user",
+                    );
+                } else {
+                    self.text("msg_denied", "ok, not writing it");
+                    self.result(uuid, true, "completed", "ok, not writing it");
+                }
+            }
+        } else if text.contains("ask") {
+            let tool_id = format!("toolu_{}", self.n);
+            let input = json!({"questions":[{"question":"Which color?","header":"Color","multiSelect":false,
+                "options":[{"label":"Red","description":"warm"},{"label":"Blue","description":"cool"}]}]});
+            match self.ask("AskUserQuestion", &tool_id, input) {
+                Some(resp) => {
+                    let answer = resp["updatedInput"]["answers"]["Which color?"]
+                        .as_str()
+                        .unwrap_or("none")
+                        .to_owned();
+                    self.text("msg_q", &format!("you chose {answer}"));
+                    self.result(uuid, true, "completed", "ok");
+                }
+                None => self.result(uuid, false, "aborted_tools", "interrupted"),
+            }
+        } else if text.contains("slow") {
+            let msg = "msg_slow";
+            out(
+                json!({"type":"stream_event","event":{"type":"message_start","message":{"id":msg,"content":[]}},"session_id":s,"api_message_id":msg}),
+            );
+            out(
+                json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}},"session_id":s,"api_message_id":msg}),
+            );
+            for i in 0..400 {
+                out(
+                    json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":format!("{i} ")}},"session_id":s,"api_message_id":msg}),
+                );
+                match self.next(Some(Duration::from_millis(25))) {
+                    None => return,
+                    Some(m) if m["type"] == "control_request" => {
+                        if self.control(&m) {
+                            out(
+                                json!({"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"session_id":s}),
+                            );
+                            self.result(
+                                uuid,
+                                false,
+                                "aborted_streaming",
+                                "[ede_diagnostic] result_type=user",
+                            );
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.result(uuid, true, "completed", "done counting");
+        } else {
+            self.text(&format!("msg_{}", self.n), &format!("echo: {text}"));
+            self.result(uuid, true, "completed", "echo");
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let resume = args
+        .iter()
+        .position(|a| a == "--resume")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    if let Some(r) = &resume
+        && std::env::var("FAKE_CLAUDE_LOSE_RESUME").as_deref() == Ok("1")
+    {
+        out(
+            json!({"type":"result","subtype":"error_during_execution","duration_ms":0,"is_error":true,"num_turns":0,
+            "session_id":r,"total_cost_usd":0,"usage":{},"modelUsage":{},"permission_denials":[],
+            "errors":[format!("No conversation found with session ID: {r}")]}),
+        );
+        std::process::exit(1);
+    }
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let Ok(line) = line else { break };
+            if let Ok(v) = serde_json::from_str::<Value>(&line)
+                && tx.send(v).is_err()
+            {
+                break;
+            }
+        }
+    });
+    let log = std::env::var("FAKE_CLAUDE_LOG").ok().and_then(|p| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+            .ok()
+    });
+    let session = resume.unwrap_or_else(|| format!("fake-{}", std::process::id()));
+    let mut f = Fake {
+        session,
+        rx,
+        n: 0,
+        log,
+    };
+    if let Ok(argv) = std::env::var("FAKE_CLAUDE_ARGV_LOG") {
+        let _ = std::fs::write(argv, args.join("\n"));
+    }
+    while let Some(m) = f.next(None) {
+        match m["type"].as_str() {
+            Some("control_request") => {
+                f.control(&m);
+            }
+            Some("user") => {
+                let text = m["message"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let uuid = m["uuid"].as_str().unwrap_or_default().to_owned();
+                f.turn(&text, &uuid);
+            }
+            _ => {}
+        }
+    }
+}

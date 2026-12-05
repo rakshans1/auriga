@@ -30,6 +30,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "auriga-driver-claude"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "auriga-core",
+ "auriga-protocol",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "auriga-protocol"
 version = "0.1.0"
 dependencies = [

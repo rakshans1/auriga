@@ -1,0 +1,528 @@
+//! SessionManager end to end against the fake-claude binary.
+
+use auriga_core::{CoreError, ManagerConfig, SessionManager};
+use auriga_driver_claude::ClaudeDriver;
+use auriga_protocol::rpc::*;
+use auriga_protocol::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::Receiver;
+
+struct Harness {
+    mgr: SessionManager,
+    work: PathBuf,
+    log: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+async fn harness_in(dir: tempfile::TempDir, env: &[(&str, &str)], idle: Duration) -> Harness {
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let log = dir.path().join("stdin.log");
+    let mut base = vec![
+        ("HOME".to_string(), dir.path().display().to_string()),
+        ("FAKE_CLAUDE_LOG".to_string(), log.display().to_string()),
+        (
+            "ANTHROPIC_API_KEY".to_string(),
+            "must-be-stripped".to_string(),
+        ),
+    ];
+    base.extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    let mut cfg = ManagerConfig::new(dir.path().join("data"));
+    cfg.path = Some("/usr/bin:/bin".into());
+    cfg.base_env = Some(base);
+    cfg.idle_timeout = idle;
+    cfg.interrupt_timeout = Duration::from_secs(3);
+    let driver = Arc::new(ClaudeDriver::with_bin(env!("CARGO_BIN_EXE_fake-claude")));
+    let mgr = SessionManager::start(cfg, vec![driver]).await.unwrap();
+    Harness {
+        mgr,
+        work,
+        log,
+        _dir: dir,
+    }
+}
+
+async fn harness(env: &[(&str, &str)]) -> Harness {
+    harness_in(tempfile::tempdir().unwrap(), env, Duration::from_secs(300)).await
+}
+
+impl Harness {
+    async fn session(&self, mode: PolicyMode) -> (SessionId, Receiver<Event>) {
+        let created = self
+            .mgr
+            .create_session(SessionCreateParams {
+                provider: "claude".into(),
+                account: None,
+                cwd: self.work.display().to_string(),
+                model: None,
+                effort: None,
+                policy: Policy::with_mode(mode),
+                labels: [("consumer".to_string(), "test".to_string())].into(),
+                input: None,
+            })
+            .await
+            .unwrap();
+        let id = created.session.id;
+        let (_, rx) = self
+            .mgr
+            .subscribe(
+                EventFilter {
+                    sessions: vec![id.clone()],
+                    types: vec![],
+                },
+                Some(0),
+            )
+            .unwrap();
+        (id, rx)
+    }
+}
+
+/// Wait for an event matching `pred`, returning it and everything seen before it.
+async fn until(
+    rx: &mut Receiver<Event>,
+    seen: &mut Vec<Event>,
+    pred: impl Fn(&Event) -> bool,
+) -> Event {
+    let fut = async {
+        loop {
+            let e = rx.recv().await.expect("event stream closed");
+            seen.push(e.clone());
+            if pred(&e) {
+                return e;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(15), fut)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "timed out; saw {:#?}",
+                seen.iter().map(|e| e.body.type_name()).collect::<Vec<_>>()
+            )
+        })
+}
+
+fn is_terminal(e: &Event) -> bool {
+    matches!(e.body, EventBody::TurnTerminal { .. })
+}
+
+fn pending_request(e: &Event) -> Option<Request> {
+    match &e.body {
+        EventBody::ItemStarted { item } => match &item.body {
+            ItemBody::Request(r) if r.state == RequestState::Pending => Some(r.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn terminal_status(e: &Event) -> TurnStatus {
+    match &e.body {
+        EventBody::TurnTerminal { status, .. } => *status,
+        _ => panic!("not terminal"),
+    }
+}
+
+fn states(seen: &[Event]) -> Vec<SessionState> {
+    seen.iter()
+        .filter_map(|e| match &e.body {
+            EventBody::SessionState { state, .. } => Some(*state),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn approval_round_trip_and_stale_ids() {
+    let h = harness(&[]).await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let mut seen = Vec::new();
+    h.mgr
+        .start_turn(&id, Input::text("please approve this"))
+        .await
+        .unwrap();
+    let req = until(&mut rx, &mut seen, |e| pending_request(e).is_some()).await;
+    let req = pending_request(&req).unwrap();
+    let Ask::Approval(a) = &req.ask else { panic!() };
+    assert_eq!(a.approval_kind, ApprovalKind::File);
+    let detail = h.mgr.get_session(&id).unwrap();
+    assert_eq!(detail.session.state, SessionState::NeedsYou);
+    assert_eq!(detail.pending.len(), 1);
+    assert!(detail.session.live);
+
+    let answered = h
+        .mgr
+        .respond(&req.request_id, Decision::Allow, Some("test".into()))
+        .await
+        .unwrap();
+    assert_eq!(answered.request.state, RequestState::Answered);
+    assert_eq!(answered.request.answered_by.as_deref(), Some("test"));
+    // A second answer to the same id is stale; an unknown id is not found.
+    let again = h
+        .mgr
+        .respond(&req.request_id, Decision::Deny { message: None }, None)
+        .await;
+    assert!(
+        matches!(again, Err(CoreError::StaleRequest(_))),
+        "{again:?}"
+    );
+    let unknown = h
+        .mgr
+        .respond(&"req_nope".into(), Decision::Allow, None)
+        .await;
+    assert!(matches!(unknown, Err(CoreError::NotFound(_))));
+
+    let end = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(terminal_status(&end), TurnStatus::Completed);
+    let _ = until(&mut rx, &mut seen, |e| {
+        matches!(
+            e.body,
+            EventBody::SessionState {
+                state: SessionState::Done,
+                ..
+            }
+        )
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(h.work.join("hello.txt")).unwrap(),
+        "hi"
+    );
+    assert_eq!(
+        states(&seen),
+        vec![
+            SessionState::Working,
+            SessionState::NeedsYou,
+            SessionState::Working,
+            SessionState::Done
+        ]
+    );
+    let file = seen.iter().find_map(|e| match &e.body {
+        EventBody::ItemCompleted { item } if item.kind() == "file_change" => Some(item.clone()),
+        _ => None,
+    });
+    assert_eq!(file.unwrap().status, ItemStatus::Completed);
+    // seq is gap-free and cursors increase.
+    for w in seen.windows(2) {
+        assert_eq!(w[1].seq, w[0].seq + 1);
+        assert!(w[1].cursor > w[0].cursor);
+    }
+    // The API key never reached the CLI, and the consumer did.
+    let detail = h.mgr.get_session(&id).unwrap();
+    assert!(detail.session.native_id.unwrap().starts_with("fake-"));
+}
+
+#[tokio::test]
+async fn deny_declines_the_tool_and_deny_and_stop_interrupts() {
+    let h = harness(&[]).await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let mut seen = Vec::new();
+    h.mgr.start_turn(&id, Input::text("approve")).await.unwrap();
+    let req = pending_request(&until(&mut rx, &mut seen, |e| pending_request(e).is_some()).await)
+        .unwrap();
+    h.mgr
+        .respond(
+            &req.request_id,
+            Decision::Deny {
+                message: Some("not now".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let end = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(terminal_status(&end), TurnStatus::Completed);
+    let file = seen.iter().find_map(|e| match &e.body {
+        EventBody::ItemCompleted { item } if item.kind() == "file_change" => Some(item.clone()),
+        _ => None,
+    });
+    assert_eq!(file.unwrap().status, ItemStatus::Declined);
+    assert!(!h.work.join("hello.txt").exists());
+    let stdin = std::fs::read_to_string(&h.log).unwrap();
+    assert!(
+        stdin.contains(r#""behavior":"deny","message":"not now""#),
+        "{stdin}"
+    );
+
+    h.mgr
+        .start_turn(&id, Input::text("approve again"))
+        .await
+        .unwrap();
+    let req = pending_request(&until(&mut rx, &mut seen, |e| pending_request(e).is_some()).await)
+        .unwrap();
+    h.mgr
+        .respond(
+            &req.request_id,
+            Decision::DenyAndStop { message: None },
+            None,
+        )
+        .await
+        .unwrap();
+    let end = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(terminal_status(&end), TurnStatus::Interrupted);
+}
+
+#[tokio::test]
+async fn interrupt_stops_a_streaming_turn() {
+    let h = harness(&[]).await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let mut seen = Vec::new();
+    h.mgr
+        .start_turn(&id, Input::text("slow please"))
+        .await
+        .unwrap();
+    until(&mut rx, &mut seen, |e| {
+        matches!(e.body, EventBody::ItemDelta { .. })
+    })
+    .await;
+    // A turn started while one runs is queued, and an interrupt drops it.
+    let queued = h.mgr.start_turn(&id, Input::text("later")).await.unwrap();
+    assert!(queued.queued);
+    assert!(h.mgr.interrupt(&id).await.unwrap().interrupted);
+    let first = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(first.turn.as_ref(), Some(&queued.turn));
+    assert!(
+        matches!(&first.body, EventBody::TurnTerminal { failure: Some(f), .. } if f.class == FailureClass::Cancelled)
+    );
+    let end = until(&mut rx, &mut seen, |e| {
+        is_terminal(e) && e.turn != first.turn
+    })
+    .await;
+    assert_eq!(terminal_status(&end), TurnStatus::Interrupted);
+    until(&mut rx, &mut seen, |e| {
+        matches!(
+            e.body,
+            EventBody::SessionState {
+                state: SessionState::Idle,
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(
+        !h.mgr.interrupt(&id).await.unwrap().interrupted,
+        "nothing left to interrupt"
+    );
+    // The process survives an interrupt and takes the next turn.
+    h.mgr.start_turn(&id, Input::text("hello")).await.unwrap();
+    let end = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(terminal_status(&end), TurnStatus::Completed);
+}
+
+#[tokio::test]
+async fn interrupt_cancels_a_pending_request() {
+    let h = harness(&[]).await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let mut seen = Vec::new();
+    h.mgr.start_turn(&id, Input::text("approve")).await.unwrap();
+    let req = pending_request(&until(&mut rx, &mut seen, |e| pending_request(e).is_some()).await)
+        .unwrap();
+    h.mgr.interrupt(&id).await.unwrap();
+    let end = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(terminal_status(&end), TurnStatus::Interrupted);
+    let cancelled = seen.iter().any(|e| matches!(&e.body,
+        EventBody::ItemCompleted { item } if item.id.as_str() == req.request_id.as_str() && item.status == ItemStatus::Cancelled));
+    assert!(cancelled);
+    let late = h.mgr.respond(&req.request_id, Decision::Allow, None).await;
+    assert!(matches!(late, Err(CoreError::StaleRequest(_))), "{late:?}");
+    assert!(!h.work.join("hello.txt").exists());
+}
+
+#[tokio::test]
+async fn questions_take_answers_only() {
+    let h = harness(&[]).await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let mut seen = Vec::new();
+    h.mgr.start_turn(&id, Input::text("ask me")).await.unwrap();
+    let req = pending_request(&until(&mut rx, &mut seen, |e| pending_request(e).is_some()).await)
+        .unwrap();
+    let Ask::Question(q) = &req.ask else {
+        panic!("{req:?}")
+    };
+    assert_eq!(q.questions[0].options[1].label, "Blue");
+    let wrong = h.mgr.respond(&req.request_id, Decision::Allow, None).await;
+    assert!(matches!(wrong, Err(CoreError::InvalidParams(_))));
+    let answers = [("Which color?".to_string(), "Blue".to_string())].into();
+    h.mgr
+        .respond(&req.request_id, Decision::Answer { answers }, None)
+        .await
+        .unwrap();
+    until(&mut rx, &mut seen, is_terminal).await;
+    let said = seen.iter().any(|e| matches!(&e.body,
+        EventBody::ItemCompleted { item } if item.body == ItemBody::Message { text: "you chose Blue".into() }));
+    assert!(said);
+}
+
+#[tokio::test]
+async fn full_policy_answers_by_itself() {
+    let h = harness(&[]).await;
+    let (id, mut rx) = h.session(PolicyMode::Full).await;
+    let mut seen = Vec::new();
+    h.mgr.start_turn(&id, Input::text("approve")).await.unwrap();
+    let end = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(terminal_status(&end), TurnStatus::Completed);
+    assert!(!states(&seen).contains(&SessionState::NeedsYou));
+    let by_policy = seen.iter().any(|e| matches!(&e.body,
+        EventBody::ItemCompleted { item: Item { body: ItemBody::Request(r), .. } } if r.answered_by.as_deref() == Some("policy")));
+    assert!(by_policy);
+    assert!(h.work.join("hello.txt").exists());
+}
+
+#[tokio::test]
+async fn idle_stop_then_lost_resume_starts_fresh_with_summary() {
+    let h = harness_in(
+        tempfile::tempdir().unwrap(),
+        &[("FAKE_CLAUDE_LOSE_RESUME", "1")],
+        Duration::from_millis(300),
+    )
+    .await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let mut seen = Vec::new();
+    h.mgr
+        .start_turn(&id, Input::text("hello one"))
+        .await
+        .unwrap();
+    assert_eq!(
+        terminal_status(&until(&mut rx, &mut seen, is_terminal).await),
+        TurnStatus::Completed
+    );
+    let first_native = h.mgr.get_session(&id).unwrap().session.native_id.unwrap();
+    until(
+        &mut rx,
+        &mut seen,
+        |e| matches!(&e.body, EventBody::SessionNotice { code, .. } if code == "idle_stopped"),
+    )
+    .await;
+    assert!(!h.mgr.get_session(&id).unwrap().session.live);
+
+    h.mgr
+        .start_turn(&id, Input::text("second turn"))
+        .await
+        .unwrap();
+    until(
+        &mut rx,
+        &mut seen,
+        |e| matches!(&e.body, EventBody::SessionNotice { code, .. } if code == "resume_lost"),
+    )
+    .await;
+    assert_eq!(
+        terminal_status(&until(&mut rx, &mut seen, is_terminal).await),
+        TurnStatus::Completed
+    );
+    let native = h.mgr.get_session(&id).unwrap().session.native_id.unwrap();
+    assert_ne!(native, first_native, "a fresh native session");
+    let stdin = std::fs::read_to_string(&h.log).unwrap();
+    let seeded = stdin.lines().any(|l| {
+        l.contains("could not be resumed")
+            && l.contains("User: hello one")
+            && l.contains("second turn")
+    });
+    assert!(seeded, "{stdin}");
+}
+
+#[tokio::test]
+async fn replay_after_cursor_and_restart_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let keep = dir.path().to_path_buf();
+    let h = harness_in(dir, &[], Duration::from_secs(300)).await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let mut seen = Vec::new();
+    h.mgr.start_turn(&id, Input::text("approve")).await.unwrap();
+    let req = pending_request(&until(&mut rx, &mut seen, |e| pending_request(e).is_some()).await)
+        .unwrap();
+    // A second client that reconnects after the 2nd event gets the rest, in order.
+    let mid = seen[1].cursor;
+    let (_, mut rx2) = h
+        .mgr
+        .subscribe(
+            EventFilter {
+                sessions: vec![id.clone()],
+                types: vec![],
+            },
+            Some(mid),
+        )
+        .unwrap();
+    let mut replay = Vec::new();
+    until(&mut rx2, &mut replay, |e| pending_request(e).is_some()).await;
+    assert_eq!(replay.first().unwrap().seq, seen[2].seq);
+    assert_eq!(replay.len(), seen.len() - 2);
+
+    // A daemon restart (a second manager on the same store) cancels what was pending.
+    let restarted = restart(&keep).await;
+    let detail = restarted.get_session(&id).unwrap();
+    assert_eq!(detail.session.state, SessionState::Idle);
+    assert!(detail.pending.is_empty());
+    let late = restarted
+        .respond(&req.request_id, Decision::Allow, None)
+        .await;
+    assert!(matches!(late, Err(CoreError::StaleRequest(_))), "{late:?}");
+    let events = restarted
+        .read_events(&EventsReadParams {
+            session: id.clone(),
+            after_seq: 0,
+            limit: None,
+        })
+        .unwrap();
+    assert!(events.events.iter().any(
+        |e| matches!(&e.body, EventBody::SessionNotice { code, .. } if code == "daemon_restarted")
+    ));
+}
+
+async fn restart(dir: &Path) -> SessionManager {
+    let mut cfg = ManagerConfig::new(dir.join("data"));
+    cfg.path = Some("/usr/bin:/bin".into());
+    cfg.base_env = Some(vec![]);
+    SessionManager::start(
+        cfg,
+        vec![Arc::new(ClaudeDriver::with_bin(env!(
+            "CARGO_BIN_EXE_fake-claude"
+        )))],
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn probe_and_missing_binary() {
+    let h = harness(&[]).await;
+    let p = h.mgr.probe(&"claude".into(), None).await.unwrap();
+    assert!(p.signed_in);
+    assert_eq!(p.plan.as_deref(), Some("Fake Max"));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ManagerConfig::new(dir.path().join("data"));
+    cfg.path = Some("/nonexistent".into());
+    cfg.base_env = Some(vec![]);
+    let mgr = SessionManager::start(cfg, vec![Arc::new(ClaudeDriver::new())])
+        .await
+        .unwrap();
+    let list = mgr.providers().await;
+    assert!(!list.providers[0].installed);
+    let created = mgr
+        .create_session(SessionCreateParams {
+            provider: "claude".into(),
+            account: None,
+            cwd: dir.path().display().to_string(),
+            model: None,
+            effort: None,
+            policy: Policy::ask(),
+            labels: Default::default(),
+            input: Some(Input::text("hi")),
+        })
+        .await
+        .unwrap();
+    let events = mgr
+        .read_events(&EventsReadParams {
+            session: created.session.id,
+            after_seq: 0,
+            limit: None,
+        })
+        .unwrap();
+    let failure = events.events.iter().find_map(|e| match &e.body {
+        EventBody::TurnTerminal { failure, .. } => failure.clone(),
+        _ => None,
+    });
+    assert_eq!(failure.unwrap().class, FailureClass::NotInstalled);
+}

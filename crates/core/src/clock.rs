@@ -10,12 +10,16 @@ pub fn now() -> String {
 
 /// A unix timestamp (seconds) as RFC 3339 UTC.
 pub fn from_unix(secs: i64) -> Option<String> {
-    OffsetDateTime::from_unix_timestamp(secs).ok().map(format_utc)
+    OffsetDateTime::from_unix_timestamp(secs)
+        .ok()
+        .map(format_utc)
 }
 
 /// Parse RFC 3339 into unix seconds.
 pub fn to_unix(s: &str) -> Option<i64> {
-    OffsetDateTime::parse(s, &Rfc3339).ok().map(|t| t.unix_timestamp())
+    OffsetDateTime::parse(s, &Rfc3339)
+        .ok()
+        .map(|t| t.unix_timestamp())
 }
 
 fn format_utc(t: OffsetDateTime) -> String {

@@ -58,9 +58,14 @@ pub enum DriverEvent {
     ItemUpdated(Item),
     ItemCompleted(Item),
     /// The CLI asks. `key` is the driver's handle for [`Live::respond`].
-    Request { key: String, ask: Ask },
+    Request {
+        key: String,
+        ask: Ask,
+    },
     /// The CLI withdrew a request it had asked.
-    RequestCancelled { key: String },
+    RequestCancelled {
+        key: String,
+    },
     /// The running turn ended.
     TurnEnded {
         status: TurnStatus,
@@ -73,7 +78,10 @@ pub enum DriverEvent {
         message: String,
     },
     /// The process is gone. Sent last; the channel closes after it.
-    Exited { code: Option<i32>, stderr_tail: String },
+    Exited {
+        code: Option<i32>,
+        stderr_tail: String,
+    },
 }
 
 #[async_trait]

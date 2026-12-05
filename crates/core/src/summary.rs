@@ -81,14 +81,30 @@ mod tests {
     #[test]
     fn summarises_inputs_and_replies() {
         let events = vec![
-            ev("t1", EventBody::TurnStarted { input: Input::text("create hello.txt") }),
+            ev(
+                "t1",
+                EventBody::TurnStarted {
+                    input: Input::text("create hello.txt"),
+                },
+            ),
             ev(
                 "t1",
                 EventBody::ItemCompleted {
-                    item: Item::new("m1", ItemStatus::Completed, ItemBody::Message { text: "Done.".into() }),
+                    item: Item::new(
+                        "m1",
+                        ItemStatus::Completed,
+                        ItemBody::Message {
+                            text: "Done.".into(),
+                        },
+                    ),
                 },
             ),
-            ev("t2", EventBody::TurnStarted { input: Input::text("now delete it") }),
+            ev(
+                "t2",
+                EventBody::TurnStarted {
+                    input: Input::text("now delete it"),
+                },
+            ),
         ];
         let s = from_events(&events).unwrap();
         assert!(s.contains("User: create hello.txt\nAssistant: Done.\n"));

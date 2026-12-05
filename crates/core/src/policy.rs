@@ -95,7 +95,11 @@ pub fn inside_allowed(policy: &Policy, cwd: &Path, path: &Path) -> bool {
     std::iter::once(cwd.to_path_buf())
         .chain(policy.allow_dirs.iter().map(PathBuf::from))
         .map(|d| normalize(&d))
-        .any(|d| abs.starts_with(&d) || abs.starts_with(strip_private(&d)) || strip_private(&abs).starts_with(&d))
+        .any(|d| {
+            abs.starts_with(&d)
+                || abs.starts_with(strip_private(&d))
+                || strip_private(&abs).starts_with(&d)
+        })
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -168,7 +172,10 @@ mod tests {
         let inside = approval(ApprovalKind::File, json!({"file_path": "/tmp/w/a.txt"}));
         let rel = approval(ApprovalKind::File, json!({"file_path": "sub/a.txt"}));
         let extra = approval(ApprovalKind::File, json!({"file_path": "/extra/b"}));
-        let escape = approval(ApprovalKind::File, json!({"file_path": "/private/tmp/w/../x"}));
+        let escape = approval(
+            ApprovalKind::File,
+            json!({"file_path": "/private/tmp/w/../x"}),
+        );
         let cmd = approval(ApprovalKind::Command, json!({"command": "ls"}));
         assert_eq!(auto_decision(&p, &inside, cwd), Some(Decision::Allow));
         assert_eq!(auto_decision(&p, &rel, cwd), Some(Decision::Allow));

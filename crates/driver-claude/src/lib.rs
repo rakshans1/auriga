@@ -1,0 +1,410 @@
+//! auriga's driver for the `claude` CLI.
+//!
+//! One process per session, started as
+//! `claude -p --input-format stream-json --output-format stream-json --verbose
+//! --include-partial-messages --permission-prompt-tool stdio …` with stdin kept open.
+//! User turns are written as `{"type":"user",…}` lines; the SDK control protocol rides the
+//! same pipes: `initialize`, `interrupt` and `set_permission_mode` go out as `control_request`s,
+//! and the CLI asks for tool permission with a `can_use_tool` `control_request` that auriga
+//! answers with a `control_response`. Shapes verified against claude 2.1.322; recordings in
+//! `fixtures/claude/<version>/`.
+
+pub mod mapper;
+mod process;
+
+use async_trait::async_trait;
+use auriga_core::env::which;
+use auriga_core::{Driver, DriverEvent, Live, Opened, ProbeSpec, SessionSpec};
+use auriga_protocol::rpc::{Probe, ProviderInfo};
+use auriga_protocol::*;
+use mapper::{Mapper, PendingPermission, classify_result, permission_response};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+pub const PROVIDER: &str = "claude";
+const INIT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// The claude driver. `bin` overrides the `claude` found on the login PATH.
+#[derive(Debug, Clone, Default)]
+pub struct ClaudeDriver {
+    bin: Option<PathBuf>,
+}
+
+impl ClaudeDriver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_bin(bin: impl Into<PathBuf>) -> Self {
+        Self {
+            bin: Some(bin.into()),
+        }
+    }
+
+    fn resolve(&self, path: &str) -> Result<PathBuf, Failure> {
+        match &self.bin {
+            Some(b) => Ok(b.clone()),
+            None => which("claude", path).ok_or_else(|| {
+                Failure::new(
+                    FailureClass::NotInstalled,
+                    "claude is not on the login shell's PATH",
+                )
+            }),
+        }
+    }
+}
+
+/// The base flags every claude process gets.
+fn base_args() -> Vec<String> {
+    [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--permission-prompt-tool",
+        "stdio",
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// Claude permission mode for an auriga policy mode. `full` runs in acceptEdits and auriga's
+/// policy allows the rest, so `always_ask` still holds.
+pub fn permission_mode(mode: PolicyMode) -> &'static str {
+    match mode {
+        PolicyMode::Ask => "default",
+        PolicyMode::AutoEdits | PolicyMode::Full => "acceptEdits",
+        PolicyMode::Auto => "auto",
+    }
+}
+
+/// The full argument list for a session.
+pub fn session_args(spec: &SessionSpec) -> Vec<String> {
+    let mut a = vec!["-p".to_string()];
+    // Variadic flags first, each followed by another flag.
+    if !spec.policy.allow_dirs.is_empty() {
+        a.push("--add-dir".into());
+        a.extend(spec.policy.allow_dirs.iter().cloned());
+    }
+    if !spec.policy.network {
+        a.extend(["--disallowedTools", "WebFetch", "WebSearch"].map(String::from));
+    }
+    a.extend(base_args().into_iter().skip(1));
+    a.extend([
+        "--permission-mode".into(),
+        permission_mode(spec.policy.mode).into(),
+    ]);
+    if !spec.policy.always_ask.is_empty() {
+        let ask: Vec<String> = spec
+            .policy
+            .always_ask
+            .iter()
+            .map(|p| format!("Bash({}:*)", p.trim()))
+            .collect();
+        a.extend([
+            "--settings".into(),
+            json!({ "permissions": { "ask": ask } }).to_string(),
+        ]);
+    }
+    if let Some(m) = &spec.model {
+        a.extend(["--model".into(), m.clone()]);
+    }
+    if let Some(e) = &spec.effort {
+        a.extend(["--effort".into(), e.clone()]);
+    }
+    if let Some(r) = &spec.resume {
+        a.extend(["--resume".into(), r.clone()]);
+    }
+    a
+}
+
+fn account_env(account: &rpc::Account, env: &mut std::collections::BTreeMap<String, String>) {
+    if let Some(dir) = &account.dir {
+        env.insert("CLAUDE_CONFIG_DIR".into(), dir.clone());
+    }
+}
+
+/// Start a process and complete the `initialize` handshake. Returns the initialize response
+/// and anything claude printed before it. A `result` error before the handshake (for
+/// example "No conversation found") fails with its class.
+async fn start(
+    bin: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<
+    (
+        process::Proc,
+        mpsc::UnboundedReceiver<Value>,
+        Value,
+        Vec<Value>,
+    ),
+    Failure,
+> {
+    let (proc, mut raw) = process::spawn(bin, args, cwd, env)?;
+    let mut buffered = Vec::new();
+    let resp = {
+        let init = proc.control(json!({ "subtype": "initialize", "hooks": null }));
+        tokio::pin!(init);
+        let deadline = tokio::time::sleep(INIT_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut eof = false;
+        loop {
+            tokio::select! {
+                r = &mut init => match r {
+                    Ok(v) => break v,
+                    Err(mut f) => {
+                        if let Some(early) = buffered.iter().find(|m: &&Value| m.get("type").and_then(Value::as_str) == Some("result")) {
+                            f = classify_result(early, None).1.unwrap_or(f);
+                        } else {
+                            let tail = proc.stderr_tail();
+                            if !tail.trim().is_empty() {
+                                f = mapper::classify_text(tail.trim(), None, None, None);
+                                if f.class == FailureClass::ProviderError {
+                                    f.class = FailureClass::Crashed;
+                                    f.retryable = true;
+                                }
+                            }
+                        }
+                        return Err(f);
+                    }
+                },
+                m = raw.recv(), if !eof => match m {
+                    Some(m) => {
+                        let failed = m.get("type").and_then(Value::as_str) == Some("result")
+                            && m.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                        if failed {
+                            // Returning drops the process, which kills it.
+                            let f = classify_result(&m, None).1
+                                .unwrap_or_else(|| Failure::new(FailureClass::Crashed, "claude failed to start"));
+                            return Err(f);
+                        }
+                        buffered.push(m);
+                    }
+                    None => eof = true,
+                },
+                _ = &mut deadline => {
+                    return Err(Failure::new(FailureClass::Timeout, "claude did not answer initialize in time"));
+                }
+            }
+        }
+    };
+    Ok((proc, raw, resp, buffered))
+}
+
+#[async_trait]
+impl Driver for ClaudeDriver {
+    fn provider(&self) -> ProviderId {
+        PROVIDER.into()
+    }
+
+    async fn detect(&self, path: &str) -> ProviderInfo {
+        let bin = self.resolve(path).ok();
+        let version = match &bin {
+            Some(b) => {
+                let out = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio::process::Command::new(b)
+                        .arg("--version")
+                        .kill_on_drop(true)
+                        .output(),
+                )
+                .await;
+                match out {
+                    Ok(Ok(o)) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .next()
+                        .map(str::to_owned),
+                    _ => None,
+                }
+            }
+            None => None,
+        };
+        ProviderInfo {
+            id: PROVIDER.into(),
+            installed: bin.is_some() && version.is_some(),
+            version,
+            path: bin.map(|b| b.display().to_string()),
+            supported: true,
+        }
+    }
+
+    async fn probe(&self, spec: ProbeSpec) -> Result<Probe, Failure> {
+        let mut env = spec.env;
+        account_env(&spec.account, &mut env);
+        let bin = self.resolve(env.get("PATH").map(String::as_str).unwrap_or_default())?;
+        let mut args = base_args();
+        args.extend(["--permission-mode".into(), "default".into()]);
+        let cwd = std::env::temp_dir();
+        let (mut proc, _raw, resp, _) = start(&bin, &args, &cwd, &env).await?;
+        proc.shutdown().await;
+        Ok(probe_from_initialize(&resp, spec.account.id))
+    }
+
+    async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure> {
+        let mut env = spec.env.clone();
+        account_env(&spec.account, &mut env);
+        let bin = self.resolve(env.get("PATH").map(String::as_str).unwrap_or_default())?;
+        let args = session_args(&spec);
+        let (proc, mut raw, _resp, buffered) = start(&bin, &args, &spec.cwd, &env).await?;
+
+        let mapper = Arc::new(Mutex::new(Mapper::new()));
+        let perms: Arc<Mutex<HashMap<String, PendingPermission>>> = Arc::default();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (m2, p2) = (mapper.clone(), perms.clone());
+        let mut exited = proc.exit_watch();
+        let stderr = proc.stderr_handle();
+        tokio::spawn(async move {
+            let handle = |m: Value| -> bool {
+                let (events, perm) = m2.lock().unwrap_or_else(|e| e.into_inner()).on_message(&m);
+                if let Some((k, p)) = perm {
+                    p2.lock().unwrap_or_else(|e| e.into_inner()).insert(k, p);
+                }
+                events.into_iter().all(|e| tx.send(e).is_ok())
+            };
+            for m in buffered {
+                if !handle(m) {
+                    return;
+                }
+            }
+            while let Some(m) = raw.recv().await {
+                if !handle(m) {
+                    return;
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|e| e.is_some()))
+                .await;
+            let code = exited.borrow().flatten();
+            let tail = stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let _ = tx.send(DriverEvent::Exited {
+                code,
+                stderr_tail: tail,
+            });
+        });
+        Ok(Opened {
+            live: Box::new(ClaudeLive {
+                proc,
+                mapper,
+                perms,
+            }),
+            events: rx,
+        })
+    }
+}
+
+/// A probe from the `initialize` response (no model call).
+pub fn probe_from_initialize(resp: &Value, account: AccountId) -> Probe {
+    let acc = resp.get("account").cloned().unwrap_or(Value::Null);
+    let s = |k: &str| acc.get(k).and_then(Value::as_str).map(str::to_owned);
+    let api_key_source = s("apiKeySource").unwrap_or_else(|| "none".into());
+    let signed_in = s("email").is_some()
+        || s("subscriptionType").is_some()
+        || s("tokenSource").is_some()
+        || api_key_source != "none";
+    Probe {
+        provider: PROVIDER.into(),
+        account,
+        signed_in,
+        version: resp
+            .get("claude_code_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        plan: s("subscriptionType"),
+        email: s("email"),
+        organization: s("organization"),
+        api_key_source: Some(api_key_source),
+        models: resp
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m.get("value").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        limits: None,
+        failure: (!signed_in).then(|| {
+            Failure::new(
+                FailureClass::Auth,
+                "claude is not signed in; run `claude` and /login",
+            )
+        }),
+    }
+}
+
+/// The user message line for a turn.
+pub fn user_message(text: &str, uuid: &str) -> Value {
+    json!({
+        "type": "user",
+        "session_id": "",
+        "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        "parent_tool_use_id": null,
+        "uuid": uuid,
+    })
+}
+
+struct ClaudeLive {
+    proc: process::Proc,
+    mapper: Arc<Mutex<Mapper>>,
+    perms: Arc<Mutex<HashMap<String, PendingPermission>>>,
+}
+
+impl ClaudeLive {
+    fn send_user(&mut self, input: &Input) -> Result<(), Failure> {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        self.mapper
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent_user(uuid.clone());
+        self.proc.send(&user_message(&input.text, &uuid))
+    }
+}
+
+#[async_trait]
+impl Live for ClaudeLive {
+    async fn start(&mut self, input: &Input) -> Result<(), Failure> {
+        self.send_user(input)
+    }
+
+    async fn steer(&mut self, input: &Input) -> Result<(), Failure> {
+        self.send_user(input)
+    }
+
+    async fn interrupt(&mut self) -> Result<(), Failure> {
+        self.proc
+            .control(json!({ "subtype": "interrupt" }))
+            .await
+            .map(|_| ())
+    }
+
+    async fn respond(&mut self, key: &str, decision: &Decision) -> Result<(), Failure> {
+        let pending = self
+            .perms
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+            .ok_or_else(|| {
+                Failure::new(
+                    FailureClass::ProviderError,
+                    format!("no pending permission {key}"),
+                )
+            })?;
+        let response = permission_response(&pending, decision);
+        self.proc.send(&json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": key, "response": response },
+        }))
+    }
+
+    async fn close(mut self: Box<Self>) -> Result<(), Failure> {
+        self.proc.shutdown().await;
+        Ok(())
+    }
+}

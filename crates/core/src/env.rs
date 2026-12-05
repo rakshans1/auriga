@@ -191,7 +191,10 @@ mod tests {
     #[test]
     fn login_shell_times_out() {
         // /bin/sh -ilc with a sleeping command would hang; a nonexistent shell fails fast.
-        assert_eq!(login_path_from("/nonexistent/shell", Duration::from_millis(100)), None);
+        assert_eq!(
+            login_path_from("/nonexistent/shell", Duration::from_millis(100)),
+            None
+        );
         let p = login_path_from("/bin/sh", Duration::from_secs(5));
         assert!(p.is_some_and(|p| p.contains('/')));
     }

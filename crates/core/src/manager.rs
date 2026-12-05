@@ -129,12 +129,15 @@ impl SessionManager {
         });
         inner.recover()?;
         let reaper = Arc::downgrade(&inner);
-        let every = (inner.cfg.idle_timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(15));
+        let every =
+            (inner.cfg.idle_timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(15));
         tokio::spawn(async move {
             let mut iv = tokio::time::interval(every);
             loop {
                 iv.tick().await;
-                let Some(inner) = reaper.upgrade() else { return };
+                let Some(inner) = reaper.upgrade() else {
+                    return;
+                };
                 inner.reap_idle().await;
             }
         });
@@ -162,7 +165,13 @@ impl SessionManager {
         let driver = self.inner.driver(provider)?;
         let account = self.inner.account(provider, account)?;
         let env = self.inner.child_env(&self.inner.cfg.consumer, false);
-        let mut probe = match driver.probe(ProbeSpec { account: account.clone(), env }).await {
+        let mut probe = match driver
+            .probe(ProbeSpec {
+                account: account.clone(),
+                env,
+            })
+            .await
+        {
             Ok(p) => p,
             Err(f) => Probe {
                 provider: provider.clone(),
@@ -208,7 +217,10 @@ impl SessionManager {
             return Err(CoreError::InvalidParams("`default` is reserved".into()));
         }
         if !Path::new(&p.dir).is_dir() {
-            return Err(CoreError::InvalidParams(format!("{} is not a directory", p.dir)));
+            return Err(CoreError::InvalidParams(format!(
+                "{} is not a directory",
+                p.dir
+            )));
         }
         let a = Account {
             id: p.id,
@@ -252,7 +264,13 @@ impl SessionManager {
             last_cursor: 0,
         };
         inner.store().insert_session(&info)?;
-        inner.emit(&info.id, None, EventBody::SessionCreated { session: info.clone() });
+        inner.emit(
+            &info.id,
+            None,
+            EventBody::SessionCreated {
+                session: info.clone(),
+            },
+        );
         let turn = match p.input {
             Some(input) => Some(self.start_turn(&info.id, input).await?.turn),
             None => None,
@@ -349,7 +367,10 @@ impl SessionManager {
     pub fn usage(&self, provider: &ProviderId, account: Option<&AccountId>) -> Result<UsageResult> {
         self.inner.driver(provider)?;
         let account = self.inner.account(provider, account)?;
-        let latest = self.inner.store().latest_rate_limit(provider, &account.id)?;
+        let latest = self
+            .inner
+            .store()
+            .latest_rate_limit(provider, &account.id)?;
         Ok(UsageResult {
             provider: provider.clone(),
             account: account.id,
@@ -512,7 +533,14 @@ impl Inner {
         self.emit(id, None, EventBody::SessionState { state, limited });
     }
 
-    fn notice(&self, id: &SessionId, turn: Option<&TurnId>, level: NoticeLevel, code: &str, message: String) {
+    fn notice(
+        &self,
+        id: &SessionId,
+        turn: Option<&TurnId>,
+        level: NoticeLevel,
+        code: &str,
+        message: String,
+    ) {
         self.emit(
             id,
             turn,
@@ -526,7 +554,12 @@ impl Inner {
 
     // ---- turns ----
 
-    async fn start_turn(self: Arc<Self>, id: &SessionId, input: Input, steer: bool) -> Result<TurnStartResult> {
+    async fn start_turn(
+        self: Arc<Self>,
+        id: &SessionId,
+        input: Input,
+        steer: bool,
+    ) -> Result<TurnStartResult> {
         let info = self.info(id)?;
         if info.state == SessionState::Ended {
             return Err(CoreError::InvalidState(format!(
@@ -541,12 +574,19 @@ impl Inner {
                 if let Some(l) = live.as_mut() {
                     l.steer(&input).await.map_err(CoreError::Failure)?;
                     drop(live);
-                    self.emit(id, Some(&turn), EventBody::SessionNotice {
-                        level: NoticeLevel::Info,
-                        code: "steered".into(),
-                        message: input.text.clone(),
+                    self.emit(
+                        id,
+                        Some(&turn),
+                        EventBody::SessionNotice {
+                            level: NoticeLevel::Info,
+                            code: "steered".into(),
+                            message: input.text.clone(),
+                        },
+                    );
+                    return Ok(TurnStartResult {
+                        turn,
+                        queued: false,
                     });
-                    return Ok(TurnStartResult { turn, queued: false });
                 }
             }
         }
@@ -570,12 +610,21 @@ impl Inner {
             rt.interrupting = false;
         }
         self.run_turn(sess, turn.clone(), input).await;
-        Ok(TurnStartResult { turn, queued: false })
+        Ok(TurnStartResult {
+            turn,
+            queued: false,
+        })
     }
 
     async fn run_turn(self: &Arc<Self>, sess: Arc<Sess>, turn: TurnId, input: Input) {
         let id = sess.id.clone();
-        self.emit(&id, Some(&turn), EventBody::TurnStarted { input: input.clone() });
+        self.emit(
+            &id,
+            Some(&turn),
+            EventBody::TurnStarted {
+                input: input.clone(),
+            },
+        );
         let _ = self.store().set_turn_status(&turn, "running", None, None);
         self.set_state(&id, SessionState::Working, None);
         if let Err(f) = self.ensure_live(&sess, &turn).await {
@@ -590,7 +639,10 @@ impl Inner {
             let mut live = sess.live.lock().await;
             match live.as_mut() {
                 Some(l) => l.start(&Input::text(text)).await,
-                None => Err(Failure::new(FailureClass::Crashed, "the CLI process exited before the turn started")),
+                None => Err(Failure::new(
+                    FailureClass::Crashed,
+                    "the CLI process exited before the turn started",
+                )),
             }
         };
         if let Err(f) = res {
@@ -637,7 +689,15 @@ impl Inner {
                 reset_at: f.reset_at.clone(),
                 window: None,
             });
-        self.emit(&sess.id, Some(turn), EventBody::TurnTerminal { status, failure, usage });
+        self.emit(
+            &sess.id,
+            Some(turn),
+            EventBody::TurnTerminal {
+                status,
+                failure,
+                usage,
+            },
+        );
         match next {
             Some((t, input)) => {
                 let inner = self.clone();
@@ -656,7 +716,11 @@ impl Inner {
 
     // ---- processes ----
 
-    async fn ensure_live(self: &Arc<Self>, sess: &Arc<Sess>, turn: &TurnId) -> std::result::Result<(), Failure> {
+    async fn ensure_live(
+        self: &Arc<Self>,
+        sess: &Arc<Sess>,
+        turn: &TurnId,
+    ) -> std::result::Result<(), Failure> {
         let mut live = sess.live.lock().await;
         if live.is_some() {
             return Ok(());
@@ -665,7 +729,9 @@ impl Inner {
         let internal = |e: CoreError| Failure::new(FailureClass::ProviderError, e.to_string());
         let info = self.info(&sess.id).map_err(internal)?;
         let driver = self.driver(&info.provider).map_err(internal)?;
-        let account = self.account(&info.provider, Some(&info.account)).map_err(internal)?;
+        let account = self
+            .account(&info.provider, Some(&info.account))
+            .map_err(internal)?;
         let consumer = info
             .labels
             .get("consumer")
@@ -745,7 +811,11 @@ impl Inner {
             .filter_map(|s| {
                 let (is_live, at, idle) = {
                     let rt = s.rt();
-                    (rt.is_live, rt.last_activity, rt.current.is_none() && rt.pending.is_empty())
+                    (
+                        rt.is_live,
+                        rt.last_activity,
+                        rt.current.is_none() && rt.pending.is_empty(),
+                    )
                 };
                 is_live.then_some((s, at, idle))
             })
@@ -775,8 +845,12 @@ impl Inner {
         drop(live);
         if let Some(code) = notice {
             let message = match code {
-                "idle_stopped" => "The CLI process was stopped after being idle; the next turn resumes it.",
-                "evicted" => "The CLI process was stopped to make room for another session; the next turn resumes it.",
+                "idle_stopped" => {
+                    "The CLI process was stopped after being idle; the next turn resumes it."
+                }
+                "evicted" => {
+                    "The CLI process was stopped to make room for another session; the next turn resumes it."
+                }
                 _ => "The CLI process was stopped.",
             };
             self.notice(&sess.id, None, NoticeLevel::Info, code, message.into());
@@ -801,7 +875,12 @@ impl Inner {
         }
     }
 
-    async fn on_exit(self: &Arc<Self>, sess: &Arc<Sess>, generation: u64, exit: Option<(Option<i32>, String)>) {
+    async fn on_exit(
+        self: &Arc<Self>,
+        sess: &Arc<Sess>,
+        generation: u64,
+        exit: Option<(Option<i32>, String)>,
+    ) {
         let (turn, expected) = {
             let mut rt = sess.rt();
             if rt.generation != generation {
@@ -831,7 +910,13 @@ impl Inner {
                 msg.push_str(": ");
                 msg.push_str(tail.trim());
             }
-            self.finish_turn(sess, &turn, TurnStatus::Failed, Some(Failure::new(FailureClass::Crashed, msg)), None);
+            self.finish_turn(
+                sess,
+                &turn,
+                TurnStatus::Failed,
+                Some(Failure::new(FailureClass::Crashed, msg)),
+                None,
+            );
         }
     }
 
@@ -848,7 +933,12 @@ impl Inner {
         let t = turn.as_ref();
         match ev {
             DriverEvent::Native { native_id, model } => {
-                let known = self.store().get_session(id).ok().flatten().and_then(|s| s.native_id);
+                let known = self
+                    .store()
+                    .get_session(id)
+                    .ok()
+                    .flatten()
+                    .and_then(|s| s.native_id);
                 if known.as_deref() != Some(native_id.as_str()) {
                     let _ = self.store().set_native(id, &native_id, model.as_deref());
                     self.emit(id, t, EventBody::SessionNative { native_id, model });
@@ -857,8 +947,20 @@ impl Inner {
             DriverEvent::ItemStarted(item) => {
                 self.emit(id, t, EventBody::ItemStarted { item });
             }
-            DriverEvent::ItemDelta { item_id, field, delta } => {
-                self.emit(id, t, EventBody::ItemDelta { item_id, field, delta });
+            DriverEvent::ItemDelta {
+                item_id,
+                field,
+                delta,
+            } => {
+                self.emit(
+                    id,
+                    t,
+                    EventBody::ItemDelta {
+                        item_id,
+                        field,
+                        delta,
+                    },
+                );
             }
             DriverEvent::ItemUpdated(item) => {
                 self.emit(id, t, EventBody::ItemUpdated { item });
@@ -869,7 +971,9 @@ impl Inner {
                 }
                 self.emit(id, t, EventBody::ItemCompleted { item });
             }
-            DriverEvent::Request { key, ask } => self.open_request(sess, generation, turn, key, ask).await,
+            DriverEvent::Request { key, ask } => {
+                self.open_request(sess, generation, turn, key, ask).await
+            }
             DriverEvent::RequestCancelled { key } => {
                 let rid = sess.rt().pending.remove(&key);
                 if let Some(rid) = rid {
@@ -877,7 +981,11 @@ impl Inner {
                     self.settle_state(sess);
                 }
             }
-            DriverEvent::TurnEnded { status, failure, usage } => {
+            DriverEvent::TurnEnded {
+                status,
+                failure,
+                usage,
+            } => {
                 if let Some(turn) = turn {
                     let (status, failure) = if interrupting && status != TurnStatus::Completed {
                         (TurnStatus::Interrupted, None)
@@ -887,9 +995,14 @@ impl Inner {
                     self.finish_turn(sess, &turn, status, failure, usage);
                 }
             }
-            DriverEvent::Notice { level, code, message } => self.notice(id, t, level, &code, message),
+            DriverEvent::Notice {
+                level,
+                code,
+                message,
+            } => self.notice(id, t, level, &code, message),
             DriverEvent::Exited { code, stderr_tail } => {
-                self.on_exit(sess, generation, Some((code, stderr_tail))).await;
+                self.on_exit(sess, generation, Some((code, stderr_tail)))
+                    .await;
             }
         }
     }
@@ -904,7 +1017,9 @@ impl Inner {
         key: String,
         ask: Ask,
     ) {
-        let Ok(info) = self.info(&sess.id) else { return };
+        let Ok(info) = self.info(&sess.id) else {
+            return;
+        };
         let effective = policy::effective(&info.policy);
         let auto = policy::auto_decision(&effective, &ask, Path::new(&info.cwd));
         let options = match &ask {
@@ -921,9 +1036,9 @@ impl Inner {
             answered_by: None,
         };
         let now = clock::now();
-        if let Err(e) = self
-            .store()
-            .insert_request(&sess.id, turn.as_ref(), &key, generation, &request, &now)
+        if let Err(e) =
+            self.store()
+                .insert_request(&sess.id, turn.as_ref(), &key, generation, &request, &now)
         {
             eprintln!("auriga: failed to store request: {e}");
         }
@@ -936,11 +1051,19 @@ impl Inner {
                     None => Err(Failure::new(FailureClass::Crashed, "process gone")),
                 }
             };
-            request.state = if res.is_ok() { RequestState::Answered } else { RequestState::Cancelled };
+            request.state = if res.is_ok() {
+                RequestState::Answered
+            } else {
+                RequestState::Cancelled
+            };
             request.decision = Some(decision);
             request.answered_by = Some("policy".into());
             let _ = self.store().resolve_request(&request, &now);
-            let status = if res.is_ok() { ItemStatus::Completed } else { ItemStatus::Cancelled };
+            let status = if res.is_ok() {
+                ItemStatus::Completed
+            } else {
+                ItemStatus::Cancelled
+            };
             self.emit(
                 &sess.id,
                 turn.as_ref(),
@@ -955,13 +1078,22 @@ impl Inner {
             &sess.id,
             turn.as_ref(),
             EventBody::ItemStarted {
-                item: Item::new(rid.as_str(), ItemStatus::InProgress, ItemBody::Request(request)),
+                item: Item::new(
+                    rid.as_str(),
+                    ItemStatus::InProgress,
+                    ItemBody::Request(request),
+                ),
             },
         );
         self.set_state(&sess.id, SessionState::NeedsYou, None);
     }
 
-    async fn respond(&self, rid: &RequestId, decision: Decision, by: Option<String>) -> Result<RespondResult> {
+    async fn respond(
+        &self,
+        rid: &RequestId,
+        decision: Decision,
+        by: Option<String>,
+    ) -> Result<RespondResult> {
         let stored = self
             .store()
             .get_request(rid)?
@@ -985,11 +1117,15 @@ impl Inner {
             let current = rt.generation == stored.generation
                 && rt.pending.get(&stored.native_key) == Some(rid);
             if !current {
-                return Err(CoreError::StaleRequest(format!("request {rid} is no longer pending")));
+                return Err(CoreError::StaleRequest(format!(
+                    "request {rid} is no longer pending"
+                )));
             }
             rt.pending.remove(&stored.native_key);
-            if matches!(decision, Decision::Deny { .. } | Decision::DenyAndStop { .. })
-                && let Ask::Approval(a) = &stored.request.ask
+            if matches!(
+                decision,
+                Decision::Deny { .. } | Decision::DenyAndStop { .. }
+            ) && let Ask::Approval(a) = &stored.request.ask
                 && let Some(item) = &a.item_id
             {
                 rt.declined.insert(item.clone());
@@ -1005,12 +1141,17 @@ impl Inner {
             let mut live = sess.live.lock().await;
             match live.as_mut() {
                 Some(l) => l.respond(&stored.native_key, &decision).await,
-                None => Err(Failure::new(FailureClass::Crashed, "the CLI process is gone")),
+                None => Err(Failure::new(
+                    FailureClass::Crashed,
+                    "the CLI process is gone",
+                )),
             }
         };
         if let Err(f) = res {
             self.cancel_request(rid);
-            return Err(CoreError::StaleRequest(format!("request {rid} can no longer be answered: {f}")));
+            return Err(CoreError::StaleRequest(format!(
+                "request {rid} can no longer be answered: {f}"
+            )));
         }
         let request = self.resolve(&stored, RequestState::Answered, Some(decision), by);
         self.settle_state(&sess);
@@ -1031,7 +1172,12 @@ impl Inner {
     fn cancel_request(&self, rid: &RequestId) {
         let stored = self.store().get_request(rid).ok().flatten();
         if let Some(stored) = stored.filter(|s| s.request.state == RequestState::Pending) {
-            self.resolve(&stored, RequestState::Cancelled, None, Some("auriga".into()));
+            self.resolve(
+                &stored,
+                RequestState::Cancelled,
+                None,
+                Some("auriga".into()),
+            );
         }
     }
 
@@ -1055,7 +1201,11 @@ impl Inner {
             &stored.session,
             stored.turn.as_ref(),
             EventBody::ItemCompleted {
-                item: Item::new(request.request_id.as_str(), status, ItemBody::Request(request.clone())),
+                item: Item::new(
+                    request.request_id.as_str(),
+                    status,
+                    ItemBody::Request(request.clone()),
+                ),
             },
         );
         request
@@ -1063,8 +1213,13 @@ impl Inner {
 
     fn drop_queued(&self, session: &SessionId, dropped: Vec<(TurnId, Input)>) {
         for (t, _) in dropped {
-            let f = Failure::new(FailureClass::Cancelled, "dropped from the queue by an interrupt");
-            let _ = self.store().set_turn_status(&t, "interrupted", Some(&f), Some(&clock::now()));
+            let f = Failure::new(
+                FailureClass::Cancelled,
+                "dropped from the queue by an interrupt",
+            );
+            let _ = self
+                .store()
+                .set_turn_status(&t, "interrupted", Some(&f), Some(&clock::now()));
             self.emit(
                 session,
                 Some(&t),
@@ -1091,6 +1246,10 @@ impl Inner {
             (turn, dropped, pending)
         };
         self.drop_queued(&sess.id, dropped);
+        // Withdraw pending requests first, so their end precedes the turn's.
+        for (_, rid) in &pending {
+            self.cancel_request(rid);
+        }
         let stop = Decision::DenyAndStop {
             message: Some("Interrupted by the user.".into()),
         };
@@ -1109,9 +1268,6 @@ impl Inner {
                 None => false,
             }
         };
-        for (_, rid) in &pending {
-            self.cancel_request(rid);
-        }
         let live = sess.rt().is_live;
         if !live {
             self.finish_turn(sess, &turn, TurnStatus::Interrupted, None, None);
@@ -1138,7 +1294,11 @@ impl Inner {
 
     // ---- events ----
 
-    fn subscribe(self: &Arc<Self>, filter: EventFilter, after: Option<u64>) -> Result<(u64, mpsc::Receiver<Event>)> {
+    fn subscribe(
+        self: &Arc<Self>,
+        filter: EventFilter,
+        after: Option<u64>,
+    ) -> Result<(u64, mpsc::Receiver<Event>)> {
         let mut live = self.tx.subscribe();
         let hi = self.store().max_cursor()?;
         let (tx, rx) = mpsc::channel(1024);
@@ -1196,7 +1356,9 @@ impl Inner {
                 Ok(p) => p,
                 Err(_) => return true,
             };
-            let Some(end) = page.last().map(|e| e.cursor) else { break };
+            let Some(end) = page.last().map(|e| e.cursor) else {
+                break;
+            };
             last = end;
             for e in page {
                 if wanted(&e) && tx.send(e).await.is_err() {
@@ -1216,12 +1378,22 @@ impl Inner {
             .store()
             .sessions_in_states(&[SessionState::Working, SessionState::NeedsYou])?;
         for id in ids {
-            for r in self.store().pending_requests(&id)? {
+            let pending = self.store().pending_requests(&id)?;
+            for r in pending {
                 self.resolve(&r, RequestState::Cancelled, None, Some("auriga".into()));
             }
-            for (turn, status) in self.store().open_turns(&id)? {
-                let f = Failure::new(FailureClass::Crashed, "aurigad restarted while the turn was running");
-                let _ = self.store().set_turn_status(&turn, "interrupted", Some(&f), Some(&clock::now()));
+            let open = self.store().open_turns(&id)?;
+            for (turn, status) in open {
+                let f = Failure::new(
+                    FailureClass::Crashed,
+                    "aurigad restarted while the turn was running",
+                );
+                let _ = self.store().set_turn_status(
+                    &turn,
+                    "interrupted",
+                    Some(&f),
+                    Some(&clock::now()),
+                );
                 if status == "running" {
                     self.emit(
                         &id,
