@@ -16,6 +16,7 @@ path = "src/bin/aurigad.rs"
 auriga-core.workspace = true
 auriga-driver-claude.workspace = true
 auriga-driver-codex.workspace = true
+auriga-driver-acp.workspace = true
 auriga-protocol.workspace = true
 anyhow.workspace = true
 clap.workspace = true

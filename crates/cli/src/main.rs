@@ -226,7 +226,7 @@ async fn command(c: &mut Client, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 .call(
                     "providers.probe",
                     ProbeParams {
-                        provider: provider.into(),
+                        provider: provider_id(&provider),
                         account: account.map(Into::into),
                     },
                 )
@@ -306,7 +306,7 @@ async fn command(c: &mut Client, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 .call(
                     "session.create",
                     SessionCreateParams {
-                        provider: provider.into(),
+                        provider: provider_id(&provider),
                         account: account.map(Into::into),
                         cwd: cwd.display().to_string(),
                         model,
@@ -345,7 +345,7 @@ async fn command(c: &mut Client, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 .call(
                     "session.list",
                     SessionListParams {
-                        provider: provider.map(Into::into),
+                        provider: provider.as_deref().map(provider_id),
                         states,
                         labels: parse_labels(&labels)?,
                         limit: Some(limit),
@@ -489,7 +489,7 @@ async fn command(c: &mut Client, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 .call(
                     "usage.get",
                     UsageParams {
-                        provider: provider.into(),
+                        provider: provider_id(&provider),
                         account: account.map(Into::into),
                     },
                 )
@@ -542,6 +542,14 @@ fn print_or<T: serde::Serialize>(json: bool, v: &T, text: impl FnOnce()) -> Resu
         text();
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `agy`, `grok`, `opencode` and `gemini` are short for their ACP providers (`acp:agy`, …).
+fn provider_id(name: &str) -> ProviderId {
+    match name {
+        "agy" | "grok" | "opencode" | "gemini" => format!("acp:{name}").into(),
+        other => other.into(),
+    }
 }
 
 fn parse_labels(labels: &[String]) -> Result<BTreeMap<String, String>> {

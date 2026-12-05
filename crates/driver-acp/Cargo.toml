@@ -1,0 +1,24 @@
+[package]
+name = "auriga-driver-acp"
+description = "auriga driver for Agent Client Protocol agents (agy, grok, opencode, gemini) over JSON-RPC on stdio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auriga-core.workspace = true
+auriga-protocol.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "fake-acp"
+path = "src/bin/fake-acp.rs"
+test = false
+
+[lints]
+workspace = true
