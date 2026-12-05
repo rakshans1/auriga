@@ -1,7 +1,5 @@
-/target/
-/.direnv/
-/.worktrees/
+/target
 *.db
-*.db-*
-.env
-.env.*
+*.db-wal
+*.db-shm
+.DS_Store

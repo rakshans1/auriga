@@ -1,0 +1,87 @@
+use auriga_protocol::*;
+use serde_json::json;
+
+fn roundtrip<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(v: &T) -> serde_json::Value {
+    let j = serde_json::to_value(v).unwrap();
+    let back: T = serde_json::from_value(j.clone()).unwrap();
+    assert_eq!(&back, v);
+    j
+}
+
+#[test]
+fn approval_request_item_is_flat() {
+    let item = Item::new(
+        "req_1",
+        ItemStatus::InProgress,
+        ItemBody::Request(Request {
+            request_id: "req_1".into(),
+            state: RequestState::Pending,
+            options: DecisionKind::APPROVAL.to_vec(),
+            ask: Ask::Approval(Approval {
+                approval_kind: ApprovalKind::File,
+                title: "Write hello.txt".into(),
+                detail: None,
+                tool_name: "Write".into(),
+                input: json!({"file_path": "/tmp/hello.txt", "content": "hi"}),
+                item_id: Some("toolu_1".into()),
+                blocked_path: None,
+                reason: None,
+            }),
+            decision: None,
+            answered_by: None,
+        }),
+    );
+    let j = roundtrip(&item);
+    assert_eq!(j["kind"], "request");
+    assert_eq!(j["request_kind"], "approval");
+    assert_eq!(j["request_id"], "req_1");
+    assert_eq!(j["approval_kind"], "file");
+    assert_eq!(j["tool_name"], "Write");
+    assert_eq!(j["options"], json!(["allow", "allow_for_session", "deny", "deny_and_stop"]));
+}
+
+#[test]
+fn event_envelope_is_flat() {
+    let ev = Event {
+        cursor: 7,
+        session: "ses_1".into(),
+        seq: 3,
+        turn: Some("turn_1".into()),
+        at: "2026-12-05T12:00:00.000Z".into(),
+        body: EventBody::ItemDelta { item_id: "msg_1".into(), field: DeltaField::Text, delta: "hi".into() },
+    };
+    let j = roundtrip(&ev);
+    assert_eq!(j["type"], "item.delta");
+    assert_eq!(j["field"], "text");
+    let term = Event {
+        body: EventBody::TurnTerminal {
+            status: TurnStatus::Failed,
+            failure: Some(Failure::new(FailureClass::UsageLimit, "limit").with_reset_at(Some("2026-12-05T17:00:00Z".into()))),
+            usage: None,
+        },
+        ..ev
+    };
+    let j = roundtrip(&term);
+    assert_eq!(j["failure"]["class"], "usage_limit");
+    assert_eq!(j["failure"]["retryable"], true);
+}
+
+#[test]
+fn decisions_parse_from_ui_json() {
+    let d: Decision = serde_json::from_value(json!({"kind": "deny", "message": "no"})).unwrap();
+    assert_eq!(d, Decision::Deny { message: Some("no".into()) });
+    let d: Decision = serde_json::from_value(json!({"kind": "allow_for_session"})).unwrap();
+    assert_eq!(d, Decision::AllowForSession { rule: None });
+    let d: Decision = serde_json::from_value(json!({"kind": "answer", "answers": {"Which?": "A"}})).unwrap();
+    assert_eq!(d.kind(), DecisionKind::Answer);
+}
+
+#[test]
+fn policy_defaults() {
+    let p: Policy = serde_json::from_value(json!({"mode": "auto_edits"})).unwrap();
+    assert!(p.network);
+    assert!(!p.allow_api_keys);
+    let p: Policy = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(p.mode, PolicyMode::Ask);
+    assert_eq!(serde_json::to_value(SessionState::NeedsYou).unwrap(), "needs_you");
+}

@@ -1,0 +1,14 @@
+[package]
+name = "auriga-protocol"
+description = "auriga wire types: methods, events, items, session states, requests, decisions, failures"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+
+[lints]
+workspace = true
