@@ -1,0 +1,111 @@
+//! What a provider implements. A [`Driver`] detects and probes its CLI and opens sessions; a
+//! [`Live`] is one running CLI process (or one thread on a shared server) for one session.
+//!
+//! Drivers speak in [`DriverEvent`]s: items, requests and turn ends, already normalised. The
+//! [`crate::SessionManager`] assigns turn ids, request ids, `seq` and `cursor`, applies the
+//! policy, persists and fans out.
+
+use async_trait::async_trait;
+use auriga_protocol::rpc::{Account, Probe, ProviderInfo};
+use auriga_protocol::*;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use tokio::sync::mpsc;
+
+/// Everything a driver needs to start or resume one session.
+#[derive(Debug, Clone)]
+pub struct SessionSpec {
+    pub session: SessionId,
+    pub cwd: PathBuf,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Already merged with auriga's default `always_ask`.
+    pub policy: Policy,
+    pub account: Account,
+    /// The native id to resume, if any.
+    pub resume: Option<String>,
+    /// The full child environment (PATH, keys stripped, entrypoint set).
+    pub env: BTreeMap<String, String>,
+}
+
+/// Everything a driver needs to probe an account.
+#[derive(Debug, Clone)]
+pub struct ProbeSpec {
+    pub account: Account,
+    pub env: BTreeMap<String, String>,
+}
+
+/// A running session and its event stream.
+pub struct Opened {
+    pub live: Box<dyn Live>,
+    pub events: mpsc::UnboundedReceiver<DriverEvent>,
+}
+
+/// Normalised output of a driver. Turn ids, request ids and cursors are the manager's job.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DriverEvent {
+    /// The native session id (and model) is known.
+    Native {
+        native_id: String,
+        model: Option<String>,
+    },
+    ItemStarted(Item),
+    ItemDelta {
+        item_id: ItemId,
+        field: DeltaField,
+        delta: String,
+    },
+    ItemUpdated(Item),
+    ItemCompleted(Item),
+    /// The CLI asks. `key` is the driver's handle for [`Live::respond`].
+    Request { key: String, ask: Ask },
+    /// The CLI withdrew a request it had asked.
+    RequestCancelled { key: String },
+    /// The running turn ended.
+    TurnEnded {
+        status: TurnStatus,
+        failure: Option<Failure>,
+        usage: Option<Usage>,
+    },
+    Notice {
+        level: NoticeLevel,
+        code: String,
+        message: String,
+    },
+    /// The process is gone. Sent last; the channel closes after it.
+    Exited { code: Option<i32>, stderr_tail: String },
+}
+
+#[async_trait]
+pub trait Driver: Send + Sync {
+    fn provider(&self) -> ProviderId;
+
+    /// Is the CLI installed, where, which version. `path` is the login-shell PATH.
+    async fn detect(&self, path: &str) -> ProviderInfo;
+
+    /// Signed in? Plan and account. Must not spend model tokens.
+    async fn probe(&self, spec: ProbeSpec) -> Result<Probe, Failure>;
+
+    /// Start or resume a session. A resume the provider cannot honour fails with
+    /// [`FailureClass::ResumeLost`]; the manager then opens a fresh one with a summary.
+    async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure>;
+}
+
+#[async_trait]
+pub trait Live: Send {
+    /// Start a turn with `input`. Returns once the input is handed to the CLI.
+    async fn start(&mut self, input: &Input) -> Result<(), Failure>;
+
+    /// Add input to the running turn.
+    async fn steer(&mut self, input: &Input) -> Result<(), Failure>;
+
+    /// Ask the CLI to stop the running turn. The turn's end still arrives as
+    /// [`DriverEvent::TurnEnded`].
+    async fn interrupt(&mut self) -> Result<(), Failure>;
+
+    /// Answer the request the driver raised as `key`.
+    async fn respond(&mut self, key: &str, decision: &Decision) -> Result<(), Failure>;
+
+    /// Stop the process. The event channel closes after [`DriverEvent::Exited`].
+    async fn close(self: Box<Self>) -> Result<(), Failure>;
+}

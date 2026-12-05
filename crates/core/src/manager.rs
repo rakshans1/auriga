@@ -1,0 +1,1248 @@
+//! The session runtime: owns CLI processes through drivers, assigns ids, applies policy,
+//! records every event, and fans events out to subscribers.
+//!
+//! Locking: `Inner.store` and `Sess.rt` are std mutexes, never held across an `.await`.
+//! `Sess.live` is an async mutex around the running [`Live`]. Lock order when both are
+//! needed: take what you need from `rt`, drop it, then lock `live`.
+
+use crate::clock;
+use crate::driver::{Driver, DriverEvent, Live, ProbeSpec, SessionSpec};
+use crate::env::{self, EnvOptions};
+use crate::error::{CoreError, Result};
+use crate::policy;
+use crate::summary;
+use auriga_protocol::rpc::*;
+use auriga_protocol::*;
+use auriga_store::{Store, StoredRequest};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
+
+/// Runtime configuration.
+#[derive(Debug, Clone)]
+pub struct ManagerConfig {
+    /// The store lives at `data_dir/auriga.db`.
+    pub data_dir: PathBuf,
+    /// Default consumer name (`CLAUDE_CODE_ENTRYPOINT`) when a session has no `consumer` label.
+    pub consumer: String,
+    /// Stop a CLI process after this long without a turn; the next turn resumes it.
+    pub idle_timeout: Duration,
+    /// How long an interrupt may take before the process is killed.
+    pub interrupt_timeout: Duration,
+    /// Soft cap on live processes: when reached, the least recently active idle process is
+    /// stopped before a new one starts.
+    pub max_live: usize,
+    /// `PATH` for children. `None`: the login shell's PATH (falls back to the inherited one).
+    pub path: Option<String>,
+    /// Base environment for children. `None`: this process's environment.
+    pub base_env: Option<Vec<(String, String)>>,
+}
+
+impl ManagerConfig {
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            data_dir: data_dir.into(),
+            consumer: "auriga".into(),
+            idle_timeout: Duration::from_secs(300),
+            interrupt_timeout: Duration::from_secs(10),
+            max_live: 16,
+            path: None,
+            base_env: None,
+        }
+    }
+}
+
+/// Cheap to clone; all clones share one runtime.
+#[derive(Clone)]
+pub struct SessionManager {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    cfg: ManagerConfig,
+    store: Mutex<Store>,
+    tx: broadcast::Sender<Event>,
+    drivers: BTreeMap<ProviderId, Arc<dyn Driver>>,
+    sessions: Mutex<HashMap<SessionId, Arc<Sess>>>,
+    path: String,
+}
+
+struct Sess {
+    id: SessionId,
+    live: AsyncMutex<Option<Box<dyn Live>>>,
+    rt: Mutex<Rt>,
+}
+
+#[derive(Default)]
+struct Rt {
+    /// Incremented on every process start; events and requests of older processes are stale.
+    generation: u64,
+    is_live: bool,
+    current: Option<TurnId>,
+    queue: VecDeque<(TurnId, Input)>,
+    last_activity: Option<Instant>,
+    /// Summary to prepend to the next input after a lost resume.
+    pending_prefix: Option<String>,
+    /// The generation whose exit is expected (idle stop, close, interrupt kill).
+    closing_gen: Option<u64>,
+    interrupting: bool,
+    /// native key → request id, for pending requests of the current generation.
+    pending: HashMap<String, RequestId>,
+    /// Tool items whose approval was refused.
+    declined: HashSet<ItemId>,
+}
+
+impl Sess {
+    fn rt(&self) -> MutexGuard<'_, Rt> {
+        self.rt.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+const MAX_EVENTS_READ: u32 = 5000;
+
+impl SessionManager {
+    /// Open the store, recover sessions orphaned by a previous daemon, start the idle reaper.
+    /// Must be called inside a tokio runtime.
+    pub async fn start(cfg: ManagerConfig, drivers: Vec<Arc<dyn Driver>>) -> Result<Self> {
+        let store = Store::open(&cfg.data_dir.join("auriga.db"))?;
+        let path = match &cfg.path {
+            Some(p) => p.clone(),
+            None => {
+                let fallback = std::env::var("PATH").unwrap_or_default();
+                tokio::task::spawn_blocking(env::login_path)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(fallback)
+            }
+        };
+        let (tx, _) = broadcast::channel(4096);
+        let inner = Arc::new(Inner {
+            cfg,
+            store: Mutex::new(store),
+            tx,
+            drivers: drivers.into_iter().map(|d| (d.provider(), d)).collect(),
+            sessions: Mutex::new(HashMap::new()),
+            path,
+        });
+        inner.recover()?;
+        let reaper = Arc::downgrade(&inner);
+        let every = (inner.cfg.idle_timeout / 4).clamp(Duration::from_millis(50), Duration::from_secs(15));
+        tokio::spawn(async move {
+            let mut iv = tokio::time::interval(every);
+            loop {
+                iv.tick().await;
+                let Some(inner) = reaper.upgrade() else { return };
+                inner.reap_idle().await;
+            }
+        });
+        Ok(Self { inner })
+    }
+
+    pub fn config(&self) -> &ManagerConfig {
+        &self.inner.cfg
+    }
+
+    /// The PATH children are started with.
+    pub fn child_path(&self) -> &str {
+        &self.inner.path
+    }
+
+    pub async fn providers(&self) -> ProvidersListResult {
+        let mut providers = Vec::new();
+        for d in self.inner.drivers.values() {
+            providers.push(d.detect(&self.inner.path).await);
+        }
+        ProvidersListResult { providers }
+    }
+
+    pub async fn probe(&self, provider: &ProviderId, account: Option<&AccountId>) -> Result<Probe> {
+        let driver = self.inner.driver(provider)?;
+        let account = self.inner.account(provider, account)?;
+        let env = self.inner.child_env(&self.inner.cfg.consumer, false);
+        let mut probe = match driver.probe(ProbeSpec { account: account.clone(), env }).await {
+            Ok(p) => p,
+            Err(f) => Probe {
+                provider: provider.clone(),
+                account: account.id.clone(),
+                signed_in: false,
+                version: None,
+                plan: None,
+                email: None,
+                organization: None,
+                api_key_source: None,
+                models: vec![],
+                limits: None,
+                failure: Some(f),
+            },
+        };
+        probe.limits = self
+            .inner
+            .store()
+            .latest_rate_limit(provider, &account.id)?
+            .map(|(r, _)| r);
+        Ok(probe)
+    }
+
+    pub fn accounts(&self, provider: Option<&ProviderId>) -> Result<AccountsListResult> {
+        let mut accounts: Vec<Account> = self
+            .inner
+            .drivers
+            .keys()
+            .filter(|p| provider.is_none_or(|q| q == *p))
+            .map(|p| Account {
+                id: "default".into(),
+                provider: p.clone(),
+                dir: None,
+            })
+            .collect();
+        accounts.extend(self.inner.store().list_accounts(provider)?);
+        Ok(AccountsListResult { accounts })
+    }
+
+    pub fn add_account(&self, p: AccountsAddParams) -> Result<Account> {
+        self.inner.driver(&p.provider)?;
+        if p.id.as_str() == "default" {
+            return Err(CoreError::InvalidParams("`default` is reserved".into()));
+        }
+        if !Path::new(&p.dir).is_dir() {
+            return Err(CoreError::InvalidParams(format!("{} is not a directory", p.dir)));
+        }
+        let a = Account {
+            id: p.id,
+            provider: p.provider,
+            dir: Some(p.dir),
+        };
+        self.inner.store().add_account(&a)?;
+        Ok(a)
+    }
+
+    pub async fn create_session(&self, p: SessionCreateParams) -> Result<SessionCreateResult> {
+        let inner = &self.inner;
+        inner.driver(&p.provider)?;
+        let account = inner.account(&p.provider, p.account.as_ref())?;
+        let cwd = PathBuf::from(&p.cwd);
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err(CoreError::InvalidParams(format!(
+                "cwd must be an existing absolute directory: {}",
+                p.cwd
+            )));
+        }
+        let now = clock::now();
+        let info = SessionInfo {
+            id: clock::new_id("ses").into(),
+            provider: p.provider,
+            account: account.id,
+            native_id: None,
+            cwd: p.cwd,
+            model: p.model,
+            effort: p.effort,
+            policy: p.policy,
+            labels: p.labels,
+            state: SessionState::Idle,
+            limited: None,
+            title: None,
+            created_at: now.clone(),
+            updated_at: now,
+            turns: 0,
+            pending_requests: 0,
+            live: false,
+            last_cursor: 0,
+        };
+        inner.store().insert_session(&info)?;
+        inner.emit(&info.id, None, EventBody::SessionCreated { session: info.clone() });
+        let turn = match p.input {
+            Some(input) => Some(self.start_turn(&info.id, input).await?.turn),
+            None => None,
+        };
+        Ok(SessionCreateResult {
+            session: inner.info(&info.id)?,
+            turn,
+        })
+    }
+
+    pub fn list_sessions(&self, p: &SessionListParams) -> Result<SessionListResult> {
+        let mut sessions = self.inner.store().list_sessions(p)?;
+        for s in &mut sessions {
+            s.live = self.inner.is_live(&s.id);
+        }
+        Ok(SessionListResult { sessions })
+    }
+
+    pub fn get_session(&self, id: &SessionId) -> Result<SessionDetail> {
+        let session = self.inner.info(id)?;
+        let pending = self
+            .inner
+            .store()
+            .pending_requests(id)?
+            .into_iter()
+            .map(|r| r.request)
+            .collect();
+        Ok(SessionDetail { session, pending })
+    }
+
+    pub fn resume_session(&self, id: &SessionId) -> Result<SessionInfo> {
+        let info = self.inner.info(id)?;
+        if info.state == SessionState::Ended {
+            self.inner.set_state(id, SessionState::Idle, None);
+        }
+        self.inner.info(id)
+    }
+
+    pub async fn close_session(&self, id: &SessionId) -> Result<SessionInfo> {
+        self.inner.info(id)?;
+        let sess = self.inner.sess(id)?;
+        self.inner.interrupt(&sess).await?;
+        self.inner.stop_process(&sess, None).await;
+        self.inner.set_state(id, SessionState::Ended, None);
+        self.inner.info(id)
+    }
+
+    pub async fn start_turn(&self, id: &SessionId, input: Input) -> Result<TurnStartResult> {
+        self.inner.clone().start_turn(id, input, false).await
+    }
+
+    pub async fn steer(&self, id: &SessionId, input: Input) -> Result<TurnStartResult> {
+        self.inner.clone().start_turn(id, input, true).await
+    }
+
+    pub async fn interrupt(&self, id: &SessionId) -> Result<InterruptResult> {
+        let sess = self.inner.sess(id)?;
+        Ok(InterruptResult {
+            interrupted: self.inner.interrupt(&sess).await?,
+        })
+    }
+
+    pub async fn respond(
+        &self,
+        request_id: &RequestId,
+        decision: Decision,
+        by: Option<String>,
+    ) -> Result<RespondResult> {
+        self.inner.respond(request_id, decision, by).await
+    }
+
+    /// Events after `after_cursor` (if given) followed by live events, in cursor order.
+    /// Returns the cursor at subscription time.
+    pub fn subscribe(
+        &self,
+        filter: EventFilter,
+        after_cursor: Option<u64>,
+    ) -> Result<(u64, mpsc::Receiver<Event>)> {
+        self.inner.subscribe(filter, after_cursor)
+    }
+
+    pub fn read_events(&self, p: &EventsReadParams) -> Result<EventsReadResult> {
+        self.inner.info(&p.session)?;
+        let limit = p.limit.unwrap_or(500).clamp(1, MAX_EVENTS_READ);
+        let mut events = self
+            .inner
+            .store()
+            .session_events(&p.session, p.after_seq, limit + 1)?;
+        let more = events.len() > limit as usize;
+        events.truncate(limit as usize);
+        Ok(EventsReadResult { events, more })
+    }
+
+    pub fn usage(&self, provider: &ProviderId, account: Option<&AccountId>) -> Result<UsageResult> {
+        self.inner.driver(provider)?;
+        let account = self.inner.account(provider, account)?;
+        let latest = self.inner.store().latest_rate_limit(provider, &account.id)?;
+        Ok(UsageResult {
+            provider: provider.clone(),
+            account: account.id,
+            reported_at: latest.as_ref().map(|(_, at)| at.clone()),
+            limits: latest.map(|(r, _)| r),
+        })
+    }
+
+    /// Interrupt every running turn and stop every process. Sessions stay resumable.
+    pub async fn stop_all(&self) -> StopAllResult {
+        let all: Vec<Arc<Sess>> = self.inner.sessions_map().values().cloned().collect();
+        let mut stopped = Vec::new();
+        for sess in all {
+            let (live, working) = {
+                let rt = sess.rt();
+                (rt.is_live, rt.current.is_some())
+            };
+            if !live && !working {
+                continue;
+            }
+            let _ = self.inner.interrupt(&sess).await;
+            self.inner.stop_process(&sess, Some("stopped")).await;
+            stopped.push(sess.id.clone());
+        }
+        StopAllResult { stopped }
+    }
+
+    /// Stop every process (daemon shutdown).
+    pub async fn shutdown(&self) {
+        let all: Vec<Arc<Sess>> = self.inner.sessions_map().values().cloned().collect();
+        for sess in all {
+            let _ = self.inner.interrupt(&sess).await;
+            self.inner.stop_process(&sess, None).await;
+        }
+    }
+
+    pub fn live_count(&self) -> usize {
+        self.inner
+            .sessions_map()
+            .values()
+            .filter(|s| s.rt().is_live)
+            .count()
+    }
+
+    pub fn cursor(&self) -> u64 {
+        self.inner.store().max_cursor().unwrap_or(0)
+    }
+}
+
+impl Inner {
+    fn store(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn sessions_map(&self) -> MutexGuard<'_, HashMap<SessionId, Arc<Sess>>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn driver(&self, p: &ProviderId) -> Result<Arc<dyn Driver>> {
+        self.drivers
+            .get(p)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("unknown provider {p}")))
+    }
+
+    fn account(&self, provider: &ProviderId, id: Option<&AccountId>) -> Result<Account> {
+        match id {
+            None => Ok(Account {
+                id: "default".into(),
+                provider: provider.clone(),
+                dir: None,
+            }),
+            Some(id) if id.as_str() == "default" => self.account(provider, None),
+            Some(id) => self
+                .store()
+                .get_account(provider, id)?
+                .ok_or_else(|| CoreError::NotFound(format!("unknown account {id} for {provider}"))),
+        }
+    }
+
+    fn info(&self, id: &SessionId) -> Result<SessionInfo> {
+        let mut info = self
+            .store()
+            .get_session(id)?
+            .ok_or_else(|| CoreError::NotFound(format!("unknown session {id}")))?;
+        info.live = self.is_live(id);
+        Ok(info)
+    }
+
+    fn is_live(&self, id: &SessionId) -> bool {
+        self.sessions_map().get(id).is_some_and(|s| s.rt().is_live)
+    }
+
+    /// The runtime record for a stored session, created on first use.
+    fn sess(&self, id: &SessionId) -> Result<Arc<Sess>> {
+        if let Some(s) = self.sessions_map().get(id) {
+            return Ok(s.clone());
+        }
+        self.info(id)?;
+        let mut map = self.sessions_map();
+        Ok(map
+            .entry(id.clone())
+            .or_insert_with(|| {
+                Arc::new(Sess {
+                    id: id.clone(),
+                    live: AsyncMutex::new(None),
+                    rt: Mutex::new(Rt::default()),
+                })
+            })
+            .clone())
+    }
+
+    fn child_env(&self, consumer: &str, allow_api_keys: bool) -> BTreeMap<String, String> {
+        let base = self
+            .cfg
+            .base_env
+            .clone()
+            .unwrap_or_else(|| std::env::vars().collect());
+        env::build(
+            base,
+            &EnvOptions {
+                consumer: consumer.to_owned(),
+                allow_api_keys,
+                path: Some(self.path.clone()),
+                extra: vec![],
+            },
+        )
+    }
+
+    /// Append to the log and fan out. The store lock is held across both so broadcast order
+    /// equals cursor order.
+    fn emit(&self, session: &SessionId, turn: Option<&TurnId>, body: EventBody) -> Option<Event> {
+        let mut store = self.store();
+        match store.append_event(session, turn, &clock::now(), body) {
+            Ok(ev) => {
+                let _ = self.tx.send(ev.clone());
+                Some(ev)
+            }
+            Err(e) => {
+                eprintln!("auriga: failed to record event for {session}: {e}");
+                None
+            }
+        }
+    }
+
+    fn set_state(&self, id: &SessionId, state: SessionState, limited: Option<Limited>) {
+        let current = self.store().get_session(id).ok().flatten();
+        if current
+            .as_ref()
+            .is_some_and(|c| c.state == state && c.limited == limited)
+        {
+            return;
+        }
+        if let Err(e) = self
+            .store()
+            .set_session_state(id, state, limited.as_ref(), &clock::now())
+        {
+            eprintln!("auriga: failed to store state for {id}: {e}");
+        }
+        self.emit(id, None, EventBody::SessionState { state, limited });
+    }
+
+    fn notice(&self, id: &SessionId, turn: Option<&TurnId>, level: NoticeLevel, code: &str, message: String) {
+        self.emit(
+            id,
+            turn,
+            EventBody::SessionNotice {
+                level,
+                code: code.into(),
+                message,
+            },
+        );
+    }
+
+    // ---- turns ----
+
+    async fn start_turn(self: Arc<Self>, id: &SessionId, input: Input, steer: bool) -> Result<TurnStartResult> {
+        let info = self.info(id)?;
+        if info.state == SessionState::Ended {
+            return Err(CoreError::InvalidState(format!(
+                "session {id} is ended; call session.resume first"
+            )));
+        }
+        let sess = self.sess(id)?;
+        if steer {
+            let current = sess.rt().current.clone();
+            if let Some(turn) = current {
+                let mut live = sess.live.lock().await;
+                if let Some(l) = live.as_mut() {
+                    l.steer(&input).await.map_err(CoreError::Failure)?;
+                    drop(live);
+                    self.emit(id, Some(&turn), EventBody::SessionNotice {
+                        level: NoticeLevel::Info,
+                        code: "steered".into(),
+                        message: input.text.clone(),
+                    });
+                    return Ok(TurnStartResult { turn, queued: false });
+                }
+            }
+        }
+        let turn: TurnId = clock::new_id("turn").into();
+        let now = clock::now();
+        {
+            let store = self.store();
+            store.insert_turn(&turn, id, &input, "queued", &now)?;
+            let title: String = input.text.trim().chars().take(80).collect();
+            if !title.is_empty() {
+                store.set_title_if_empty(id, title.lines().next().unwrap_or(&title))?;
+            }
+        }
+        {
+            let mut rt = sess.rt();
+            if rt.current.is_some() {
+                rt.queue.push_back((turn.clone(), input));
+                return Ok(TurnStartResult { turn, queued: true });
+            }
+            rt.current = Some(turn.clone());
+            rt.interrupting = false;
+        }
+        self.run_turn(sess, turn.clone(), input).await;
+        Ok(TurnStartResult { turn, queued: false })
+    }
+
+    async fn run_turn(self: &Arc<Self>, sess: Arc<Sess>, turn: TurnId, input: Input) {
+        let id = sess.id.clone();
+        self.emit(&id, Some(&turn), EventBody::TurnStarted { input: input.clone() });
+        let _ = self.store().set_turn_status(&turn, "running", None, None);
+        self.set_state(&id, SessionState::Working, None);
+        if let Err(f) = self.ensure_live(&sess, &turn).await {
+            self.finish_turn(&sess, &turn, TurnStatus::Failed, Some(f), None);
+            return;
+        }
+        let text = match sess.rt().pending_prefix.take() {
+            Some(prefix) => format!("{prefix}{}", input.text),
+            None => input.text,
+        };
+        let res = {
+            let mut live = sess.live.lock().await;
+            match live.as_mut() {
+                Some(l) => l.start(&Input::text(text)).await,
+                None => Err(Failure::new(FailureClass::Crashed, "the CLI process exited before the turn started")),
+            }
+        };
+        if let Err(f) = res {
+            self.finish_turn(&sess, &turn, TurnStatus::Failed, Some(f), None);
+        }
+    }
+
+    /// End the current turn once: settle its requests, record, pick the session state, and
+    /// start the next queued turn.
+    fn finish_turn(
+        self: &Arc<Self>,
+        sess: &Arc<Sess>,
+        turn: &TurnId,
+        status: TurnStatus,
+        failure: Option<Failure>,
+        usage: Option<Usage>,
+    ) {
+        let (pending, next) = {
+            let mut rt = sess.rt();
+            if rt.current.as_ref() != Some(turn) {
+                return;
+            }
+            rt.current = None;
+            rt.interrupting = false;
+            rt.last_activity = Some(Instant::now());
+            let pending: Vec<RequestId> = rt.pending.drain().map(|(_, r)| r).collect();
+            let next = rt.queue.pop_front();
+            if let Some((t, _)) = &next {
+                rt.current = Some(t.clone());
+            }
+            (pending, next)
+        };
+        for rid in pending {
+            self.cancel_request(&rid);
+        }
+        let now = clock::now();
+        let _ = self
+            .store()
+            .set_turn_status(turn, status.as_str(), failure.as_ref(), Some(&now));
+        let limited = failure
+            .as_ref()
+            .filter(|f| f.class == FailureClass::UsageLimit)
+            .map(|f| Limited {
+                reset_at: f.reset_at.clone(),
+                window: None,
+            });
+        self.emit(&sess.id, Some(turn), EventBody::TurnTerminal { status, failure, usage });
+        match next {
+            Some((t, input)) => {
+                let inner = self.clone();
+                let sess = sess.clone();
+                tokio::spawn(async move { inner.run_turn(sess, t, input).await });
+            }
+            None => {
+                let state = match status {
+                    TurnStatus::Completed => SessionState::Done,
+                    _ => SessionState::Idle,
+                };
+                self.set_state(&sess.id, state, limited);
+            }
+        }
+    }
+
+    // ---- processes ----
+
+    async fn ensure_live(self: &Arc<Self>, sess: &Arc<Sess>, turn: &TurnId) -> std::result::Result<(), Failure> {
+        let mut live = sess.live.lock().await;
+        if live.is_some() {
+            return Ok(());
+        }
+        self.make_room(&sess.id).await;
+        let internal = |e: CoreError| Failure::new(FailureClass::ProviderError, e.to_string());
+        let info = self.info(&sess.id).map_err(internal)?;
+        let driver = self.driver(&info.provider).map_err(internal)?;
+        let account = self.account(&info.provider, Some(&info.account)).map_err(internal)?;
+        let consumer = info
+            .labels
+            .get("consumer")
+            .cloned()
+            .unwrap_or_else(|| self.cfg.consumer.clone());
+        let mut spec = SessionSpec {
+            session: info.id.clone(),
+            cwd: PathBuf::from(&info.cwd),
+            model: info.model.clone(),
+            effort: info.effort.clone(),
+            policy: policy::effective(&info.policy),
+            account,
+            resume: info.native_id.clone(),
+            env: self.child_env(&consumer, info.policy.allow_api_keys),
+        };
+        let opened = match driver.open(spec.clone()).await {
+            Ok(o) => o,
+            Err(f) if f.class == FailureClass::ResumeLost => {
+                let events = self
+                    .store()
+                    .session_events(&info.id, 0, u32::MAX)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|e| e.turn.as_ref() != Some(turn))
+                    .collect::<Vec<_>>();
+                let summary = summary::from_events(&events);
+                let _ = self.store().clear_native(&info.id);
+                let how = if summary.is_some() {
+                    "Started a fresh session seeded with a summary of the earlier turns."
+                } else {
+                    "Started a fresh session."
+                };
+                self.notice(
+                    &info.id,
+                    Some(turn),
+                    NoticeLevel::Warning,
+                    "resume_lost",
+                    format!(
+                        "Could not resume {} session {}: {}. {how}",
+                        info.provider,
+                        info.native_id.as_deref().unwrap_or("?"),
+                        f.message
+                    ),
+                );
+                sess.rt().pending_prefix = summary;
+                spec.resume = None;
+                driver.open(spec).await?
+            }
+            Err(f) => return Err(f),
+        };
+        let generation = {
+            let mut rt = sess.rt();
+            rt.generation += 1;
+            rt.is_live = true;
+            rt.last_activity = Some(Instant::now());
+            rt.generation
+        };
+        *live = Some(opened.live);
+        let inner = self.clone();
+        let sess2 = sess.clone();
+        let mut events = opened.events;
+        tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                inner.on_driver_event(&sess2, generation, ev).await;
+            }
+            inner.on_exit(&sess2, generation, None).await;
+        });
+        Ok(())
+    }
+
+    /// Stop the least recently active idle process when the live cap is reached.
+    async fn make_room(&self, except: &SessionId) {
+        let candidates: Vec<Arc<Sess>> = self.sessions_map().values().cloned().collect();
+        let live: Vec<(Arc<Sess>, Option<Instant>, bool)> = candidates
+            .into_iter()
+            .filter(|s| &s.id != except)
+            .filter_map(|s| {
+                let (is_live, at, idle) = {
+                    let rt = s.rt();
+                    (rt.is_live, rt.last_activity, rt.current.is_none() && rt.pending.is_empty())
+                };
+                is_live.then_some((s, at, idle))
+            })
+            .collect();
+        if live.len() < self.cfg.max_live {
+            return;
+        }
+        if let Some((s, _, _)) = live
+            .into_iter()
+            .filter(|(_, _, idle)| *idle)
+            .min_by_key(|(_, at, _)| *at)
+        {
+            self.stop_process(&s, Some("evicted")).await;
+        }
+    }
+
+    /// Stop the CLI process of a session, expecting its exit.
+    async fn stop_process(&self, sess: &Arc<Sess>, notice: Option<&str>) {
+        let mut live = sess.live.lock().await;
+        let Some(l) = live.take() else { return };
+        {
+            let mut rt = sess.rt();
+            rt.closing_gen = Some(rt.generation);
+            rt.is_live = false;
+        }
+        let _ = l.close().await;
+        drop(live);
+        if let Some(code) = notice {
+            let message = match code {
+                "idle_stopped" => "The CLI process was stopped after being idle; the next turn resumes it.",
+                "evicted" => "The CLI process was stopped to make room for another session; the next turn resumes it.",
+                _ => "The CLI process was stopped.",
+            };
+            self.notice(&sess.id, None, NoticeLevel::Info, code, message.into());
+        }
+    }
+
+    async fn reap_idle(&self) {
+        let all: Vec<Arc<Sess>> = self.sessions_map().values().cloned().collect();
+        for sess in all {
+            let due = {
+                let rt = sess.rt();
+                rt.is_live
+                    && rt.current.is_none()
+                    && rt.pending.is_empty()
+                    && rt
+                        .last_activity
+                        .is_some_and(|t| t.elapsed() >= self.cfg.idle_timeout)
+            };
+            if due {
+                self.stop_process(&sess, Some("idle_stopped")).await;
+            }
+        }
+    }
+
+    async fn on_exit(self: &Arc<Self>, sess: &Arc<Sess>, generation: u64, exit: Option<(Option<i32>, String)>) {
+        let (turn, expected) = {
+            let mut rt = sess.rt();
+            if rt.generation != generation {
+                return;
+            }
+            let expected = rt.closing_gen == Some(generation) || rt.interrupting;
+            rt.is_live = false;
+            (rt.current.clone(), expected)
+        };
+        {
+            // A crashed process leaves its Live in the slot.
+            let mut live = sess.live.lock().await;
+            if sess.rt().generation == generation {
+                live.take();
+            }
+        }
+        let Some(turn) = turn else { return };
+        if expected {
+            self.finish_turn(sess, &turn, TurnStatus::Interrupted, None, None);
+        } else {
+            let (code, tail) = exit.unwrap_or((None, String::new()));
+            let mut msg = match code {
+                Some(c) => format!("the CLI exited with code {c}"),
+                None => "the CLI exited".to_string(),
+            };
+            if !tail.trim().is_empty() {
+                msg.push_str(": ");
+                msg.push_str(tail.trim());
+            }
+            self.finish_turn(sess, &turn, TurnStatus::Failed, Some(Failure::new(FailureClass::Crashed, msg)), None);
+        }
+    }
+
+    async fn on_driver_event(self: &Arc<Self>, sess: &Arc<Sess>, generation: u64, ev: DriverEvent) {
+        let (turn, interrupting) = {
+            let mut rt = sess.rt();
+            if rt.generation != generation {
+                return;
+            }
+            rt.last_activity = Some(Instant::now());
+            (rt.current.clone(), rt.interrupting)
+        };
+        let id = &sess.id;
+        let t = turn.as_ref();
+        match ev {
+            DriverEvent::Native { native_id, model } => {
+                let known = self.store().get_session(id).ok().flatten().and_then(|s| s.native_id);
+                if known.as_deref() != Some(native_id.as_str()) {
+                    let _ = self.store().set_native(id, &native_id, model.as_deref());
+                    self.emit(id, t, EventBody::SessionNative { native_id, model });
+                }
+            }
+            DriverEvent::ItemStarted(item) => {
+                self.emit(id, t, EventBody::ItemStarted { item });
+            }
+            DriverEvent::ItemDelta { item_id, field, delta } => {
+                self.emit(id, t, EventBody::ItemDelta { item_id, field, delta });
+            }
+            DriverEvent::ItemUpdated(item) => {
+                self.emit(id, t, EventBody::ItemUpdated { item });
+            }
+            DriverEvent::ItemCompleted(mut item) => {
+                if sess.rt().declined.remove(&item.id) {
+                    item.status = ItemStatus::Declined;
+                }
+                self.emit(id, t, EventBody::ItemCompleted { item });
+            }
+            DriverEvent::Request { key, ask } => self.open_request(sess, generation, turn, key, ask).await,
+            DriverEvent::RequestCancelled { key } => {
+                let rid = sess.rt().pending.remove(&key);
+                if let Some(rid) = rid {
+                    self.cancel_request(&rid);
+                    self.settle_state(sess);
+                }
+            }
+            DriverEvent::TurnEnded { status, failure, usage } => {
+                if let Some(turn) = turn {
+                    let (status, failure) = if interrupting && status != TurnStatus::Completed {
+                        (TurnStatus::Interrupted, None)
+                    } else {
+                        (status, failure)
+                    };
+                    self.finish_turn(sess, &turn, status, failure, usage);
+                }
+            }
+            DriverEvent::Notice { level, code, message } => self.notice(id, t, level, &code, message),
+            DriverEvent::Exited { code, stderr_tail } => {
+                self.on_exit(sess, generation, Some((code, stderr_tail))).await;
+            }
+        }
+    }
+
+    // ---- requests ----
+
+    async fn open_request(
+        self: &Arc<Self>,
+        sess: &Arc<Sess>,
+        generation: u64,
+        turn: Option<TurnId>,
+        key: String,
+        ask: Ask,
+    ) {
+        let Ok(info) = self.info(&sess.id) else { return };
+        let effective = policy::effective(&info.policy);
+        let auto = policy::auto_decision(&effective, &ask, Path::new(&info.cwd));
+        let options = match &ask {
+            Ask::Approval(_) => DecisionKind::APPROVAL.to_vec(),
+            Ask::Question(_) => DecisionKind::QUESTION.to_vec(),
+        };
+        let rid: RequestId = clock::new_id("req").into();
+        let mut request = Request {
+            request_id: rid.clone(),
+            state: RequestState::Pending,
+            options,
+            ask,
+            decision: None,
+            answered_by: None,
+        };
+        let now = clock::now();
+        if let Err(e) = self
+            .store()
+            .insert_request(&sess.id, turn.as_ref(), &key, generation, &request, &now)
+        {
+            eprintln!("auriga: failed to store request: {e}");
+        }
+        if let Some(decision) = auto {
+            // Answered by policy: recorded for audit, never shown as pending.
+            let res = {
+                let mut live = sess.live.lock().await;
+                match live.as_mut() {
+                    Some(l) => l.respond(&key, &decision).await,
+                    None => Err(Failure::new(FailureClass::Crashed, "process gone")),
+                }
+            };
+            request.state = if res.is_ok() { RequestState::Answered } else { RequestState::Cancelled };
+            request.decision = Some(decision);
+            request.answered_by = Some("policy".into());
+            let _ = self.store().resolve_request(&request, &now);
+            let status = if res.is_ok() { ItemStatus::Completed } else { ItemStatus::Cancelled };
+            self.emit(
+                &sess.id,
+                turn.as_ref(),
+                EventBody::ItemCompleted {
+                    item: Item::new(rid.as_str(), status, ItemBody::Request(request)),
+                },
+            );
+            return;
+        }
+        sess.rt().pending.insert(key, rid.clone());
+        self.emit(
+            &sess.id,
+            turn.as_ref(),
+            EventBody::ItemStarted {
+                item: Item::new(rid.as_str(), ItemStatus::InProgress, ItemBody::Request(request)),
+            },
+        );
+        self.set_state(&sess.id, SessionState::NeedsYou, None);
+    }
+
+    async fn respond(&self, rid: &RequestId, decision: Decision, by: Option<String>) -> Result<RespondResult> {
+        let stored = self
+            .store()
+            .get_request(rid)?
+            .ok_or_else(|| CoreError::NotFound(format!("unknown request {rid}")))?;
+        if stored.request.state != RequestState::Pending {
+            return Err(CoreError::StaleRequest(format!(
+                "request {rid} is already {}",
+                stored.request.state.as_str()
+            )));
+        }
+        if !stored.request.options.contains(&decision.kind()) {
+            return Err(CoreError::InvalidParams(format!(
+                "request {rid} does not accept {:?}",
+                decision.kind()
+            )));
+        }
+        let sess = self.sess(&stored.session)?;
+        {
+            // Claim the request atomically: only the first answer to the current one lands.
+            let mut rt = sess.rt();
+            let current = rt.generation == stored.generation
+                && rt.pending.get(&stored.native_key) == Some(rid);
+            if !current {
+                return Err(CoreError::StaleRequest(format!("request {rid} is no longer pending")));
+            }
+            rt.pending.remove(&stored.native_key);
+            if matches!(decision, Decision::Deny { .. } | Decision::DenyAndStop { .. })
+                && let Ask::Approval(a) = &stored.request.ask
+                && let Some(item) = &a.item_id
+            {
+                rt.declined.insert(item.clone());
+            }
+            if matches!(decision, Decision::DenyAndStop { .. }) {
+                rt.interrupting = true;
+                let dropped: Vec<(TurnId, Input)> = rt.queue.drain(..).collect();
+                drop(rt);
+                self.drop_queued(&stored.session, dropped);
+            }
+        }
+        let res = {
+            let mut live = sess.live.lock().await;
+            match live.as_mut() {
+                Some(l) => l.respond(&stored.native_key, &decision).await,
+                None => Err(Failure::new(FailureClass::Crashed, "the CLI process is gone")),
+            }
+        };
+        if let Err(f) = res {
+            self.cancel_request(rid);
+            return Err(CoreError::StaleRequest(format!("request {rid} can no longer be answered: {f}")));
+        }
+        let request = self.resolve(&stored, RequestState::Answered, Some(decision), by);
+        self.settle_state(&sess);
+        Ok(RespondResult { request })
+    }
+
+    /// Back to `working` once nothing is pending.
+    fn settle_state(&self, sess: &Arc<Sess>) {
+        let working = {
+            let rt = sess.rt();
+            rt.pending.is_empty() && rt.current.is_some()
+        };
+        if working {
+            self.set_state(&sess.id, SessionState::Working, None);
+        }
+    }
+
+    fn cancel_request(&self, rid: &RequestId) {
+        let stored = self.store().get_request(rid).ok().flatten();
+        if let Some(stored) = stored.filter(|s| s.request.state == RequestState::Pending) {
+            self.resolve(&stored, RequestState::Cancelled, None, Some("auriga".into()));
+        }
+    }
+
+    fn resolve(
+        &self,
+        stored: &StoredRequest,
+        state: RequestState,
+        decision: Option<Decision>,
+        by: Option<String>,
+    ) -> Request {
+        let mut request = stored.request.clone();
+        request.state = state;
+        request.decision = decision;
+        request.answered_by = by;
+        let _ = self.store().resolve_request(&request, &clock::now());
+        let status = match state {
+            RequestState::Answered => ItemStatus::Completed,
+            _ => ItemStatus::Cancelled,
+        };
+        self.emit(
+            &stored.session,
+            stored.turn.as_ref(),
+            EventBody::ItemCompleted {
+                item: Item::new(request.request_id.as_str(), status, ItemBody::Request(request.clone())),
+            },
+        );
+        request
+    }
+
+    fn drop_queued(&self, session: &SessionId, dropped: Vec<(TurnId, Input)>) {
+        for (t, _) in dropped {
+            let f = Failure::new(FailureClass::Cancelled, "dropped from the queue by an interrupt");
+            let _ = self.store().set_turn_status(&t, "interrupted", Some(&f), Some(&clock::now()));
+            self.emit(
+                session,
+                Some(&t),
+                EventBody::TurnTerminal {
+                    status: TurnStatus::Interrupted,
+                    failure: Some(f),
+                    usage: None,
+                },
+            );
+        }
+    }
+
+    /// Stop the running turn: drop the queue, withdraw pending requests, ask the CLI to stop,
+    /// and kill it if it does not within `interrupt_timeout`.
+    async fn interrupt(self: &Arc<Self>, sess: &Arc<Sess>) -> Result<bool> {
+        let (turn, dropped, pending) = {
+            let mut rt = sess.rt();
+            let Some(turn) = rt.current.clone() else {
+                return Ok(false);
+            };
+            rt.interrupting = true;
+            let dropped: Vec<(TurnId, Input)> = rt.queue.drain(..).collect();
+            let pending: Vec<(String, RequestId)> = rt.pending.drain().collect();
+            (turn, dropped, pending)
+        };
+        self.drop_queued(&sess.id, dropped);
+        let stop = Decision::DenyAndStop {
+            message: Some("Interrupted by the user.".into()),
+        };
+        let ok = {
+            let mut live = sess.live.lock().await;
+            match live.as_mut() {
+                Some(l) => {
+                    for (key, _) in &pending {
+                        let _ = l.respond(key, &stop).await;
+                    }
+                    matches!(
+                        tokio::time::timeout(self.cfg.interrupt_timeout, l.interrupt()).await,
+                        Ok(Ok(()))
+                    )
+                }
+                None => false,
+            }
+        };
+        for (_, rid) in &pending {
+            self.cancel_request(rid);
+        }
+        let live = sess.rt().is_live;
+        if !live {
+            self.finish_turn(sess, &turn, TurnStatus::Interrupted, None, None);
+            return Ok(true);
+        }
+        if !ok {
+            self.stop_process(sess, None).await;
+            self.finish_turn(sess, &turn, TurnStatus::Interrupted, None, None);
+            return Ok(true);
+        }
+        // The CLI acknowledged; its turn end follows. Kill it if it never comes.
+        let inner = self.clone();
+        let sess = sess.clone();
+        let wait = self.cfg.interrupt_timeout;
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if sess.rt().current.as_ref() == Some(&turn) {
+                inner.stop_process(&sess, None).await;
+                inner.finish_turn(&sess, &turn, TurnStatus::Interrupted, None, None);
+            }
+        });
+        Ok(true)
+    }
+
+    // ---- events ----
+
+    fn subscribe(self: &Arc<Self>, filter: EventFilter, after: Option<u64>) -> Result<(u64, mpsc::Receiver<Event>)> {
+        let mut live = self.tx.subscribe();
+        let hi = self.store().max_cursor()?;
+        let (tx, rx) = mpsc::channel(1024);
+        let inner = self.clone();
+        let wanted = move |e: &Event| {
+            (filter.sessions.is_empty() || filter.sessions.contains(&e.session))
+                && (filter.types.is_empty() || filter.types.iter().any(|t| t == e.body.type_name()))
+        };
+        tokio::spawn(async move {
+            let mut last = match after {
+                Some(after) => {
+                    if !inner.replay(after, hi, &wanted, &tx).await {
+                        return;
+                    }
+                    hi
+                }
+                None => hi,
+            };
+            loop {
+                match live.recv().await {
+                    Ok(e) => {
+                        if e.cursor <= last {
+                            continue;
+                        }
+                        last = e.cursor;
+                        if wanted(&e) && tx.send(e).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let now = inner.store().max_cursor().unwrap_or(last);
+                        if !inner.replay(last, now, &wanted, &tx).await {
+                            return;
+                        }
+                        last = now;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        });
+        Ok((hi, rx))
+    }
+
+    /// Send stored events in `(after, upto]` that pass `wanted`. False if the receiver is gone.
+    async fn replay(
+        &self,
+        after: u64,
+        upto: u64,
+        wanted: &(impl Fn(&Event) -> bool + Send + Sync),
+        tx: &mpsc::Sender<Event>,
+    ) -> bool {
+        let mut last = after;
+        while last < upto {
+            let page = match self.store().events_between(last, upto, &[], 1000) {
+                Ok(p) => p,
+                Err(_) => return true,
+            };
+            let Some(end) = page.last().map(|e| e.cursor) else { break };
+            last = end;
+            for e in page {
+                if wanted(&e) && tx.send(e).await.is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // ---- startup ----
+
+    /// A previous daemon's children died with it: end their turns, cancel their requests,
+    /// and leave every session resumable.
+    fn recover(&self) -> Result<()> {
+        let ids = self
+            .store()
+            .sessions_in_states(&[SessionState::Working, SessionState::NeedsYou])?;
+        for id in ids {
+            for r in self.store().pending_requests(&id)? {
+                self.resolve(&r, RequestState::Cancelled, None, Some("auriga".into()));
+            }
+            for (turn, status) in self.store().open_turns(&id)? {
+                let f = Failure::new(FailureClass::Crashed, "aurigad restarted while the turn was running");
+                let _ = self.store().set_turn_status(&turn, "interrupted", Some(&f), Some(&clock::now()));
+                if status == "running" {
+                    self.emit(
+                        &id,
+                        Some(&turn),
+                        EventBody::TurnTerminal {
+                            status: TurnStatus::Interrupted,
+                            failure: Some(f),
+                            usage: None,
+                        },
+                    );
+                }
+            }
+            self.notice(
+                &id,
+                None,
+                NoticeLevel::Warning,
+                "daemon_restarted",
+                "aurigad restarted; the running turn was stopped. The session resumes on the next turn.".into(),
+            );
+            self.set_state(&id, SessionState::Idle, None);
+        }
+        Ok(())
+    }
+}
