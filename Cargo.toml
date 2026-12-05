@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/protocol", "crates/store", "crates/core", "crates/driver-claude", "crates/daemon", "crates/cli"]
+members = ["crates/protocol", "crates/store", "crates/core", "crates/driver-claude", "crates/driver-codex", "crates/daemon", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ auriga-protocol = { path = "crates/protocol" }
 auriga-core = { path = "crates/core" }
 auriga-store = { path = "crates/store" }
 auriga-driver-claude = { path = "crates/driver-claude" }
+auriga-driver-codex = { path = "crates/driver-codex" }
 auriga-daemon = { path = "crates/daemon" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

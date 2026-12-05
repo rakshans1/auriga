@@ -5,8 +5,8 @@ gives every UI one protocol to build on: start a session, stream its turn as typ
 approvals and questions, interrupt, resume, read plan limits, and reconnect without losing anything.
 
 It starts the official CLI unmodified, never reads its credential files and never calls a model API
-itself. Claude is supported today; Codex (`codex app-server`) and ACP agents (agy, grok, opencode,
-Gemini CLI) are next. The first consumer is Worklog (a macOS app talking to `aurigad` over JSON-RPC); frnk follows.
+itself. Claude (`claude -p`) and Codex (`codex app-server`) are supported today; ACP agents (agy,
+grok, opencode, Gemini CLI) are next. The first consumer is Worklog (a macOS app talking to `aurigad` over JSON-RPC); frnk follows.
 
 Abridged from a real run (claude 2.1.322, haiku):
 
@@ -33,12 +33,15 @@ session ses_01m9360rstezja9ay0zty5ntcn · claude · /private/tmp/auriga-e2e · p
 crates/protocol       wire types only (serde + JSON Schema): methods, events, items, states, decisions, failures
 crates/core           SessionManager, Driver/Live traits, policy, child environment
 crates/driver-claude  claude -p, two-way stream-json + the SDK control protocol
+crates/driver-codex   codex app-server, JSON-RPC; one server per account shared by its sessions
 crates/store          SQLite (WAL): sessions, turns, append-only events, requests, accounts
 crates/daemon         aurigad: JSON-RPC 2.0 over ~/.auriga/aurigad.sock and stdio, many clients
 crates/cli            auriga: run, send, attach, ls, approve/deny/answer, stop, stop-all, probe, serve
 fixtures/claude/      recorded claude streams per CLI version; a fake-claude binary for tests
+fixtures/codex/       recorded codex app-server sessions per CLI version; a fake-codex binary for tests
 docs/protocol.md      the contract UIs build against
 docs/claude.md        how the claude driver talks to the CLI, with the verified message shapes
+docs/codex.md         how the codex driver talks to app-server, with the verified message shapes
 schema/               auriga.schema.json, generated from the protocol crate
 ```
 
@@ -85,7 +88,7 @@ auriga stop ses_01m93… | auriga stop-all
 
 Every command takes `--json`. `auriga` starts `aurigad` in the background when nothing answers on
 `~/.auriga/aurigad.sock`; `just serve` runs it in the foreground. `$AURIGA_HOME` moves the data dir
-and socket; `$AURIGA_CLAUDE_BIN` points at a specific claude binary. In `run`/`send`, Ctrl-C
+and socket; `$AURIGA_CLAUDE_BIN` / `$AURIGA_CODEX_BIN` point at a specific claude / codex binary. In `run`/`send`, Ctrl-C
 interrupts the turn and a second Ctrl-C detaches (the session keeps running in the daemon).
 
 ## Develop
@@ -96,5 +99,6 @@ just schema    # regenerate schema/auriga.schema.json (a test fails when it is s
 ```
 
 Parsers are pure and tested against recordings in `fixtures/<cli>/<version>/`; the session runtime
-is tested against `fake-claude`, a binary that speaks claude's stream-json and control protocol.
+is tested against `fake-claude` and `fake-codex`, binaries that speak claude's stream-json and
+control protocol and codex's app-server JSON-RPC.
 See [AGENTS.md](AGENTS.md) for conventions and the plan in `thoughts/plans/`.

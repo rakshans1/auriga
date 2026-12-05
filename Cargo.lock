@@ -105,6 +105,7 @@ dependencies = [
  "anyhow",
  "auriga-core",
  "auriga-driver-claude",
+ "auriga-driver-codex",
  "auriga-protocol",
  "clap",
  "serde",
@@ -125,6 +126,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "auriga-driver-codex"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "auriga-core",
+ "auriga-protocol",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

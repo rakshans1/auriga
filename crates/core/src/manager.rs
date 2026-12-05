@@ -187,11 +187,14 @@ impl SessionManager {
                 failure: Some(f),
             },
         };
-        probe.limits = self
-            .inner
-            .store()
-            .latest_rate_limit(provider, &account.id)?
-            .map(|(r, _)| r);
+        if probe.limits.is_none() {
+            // Providers that report limits only during a turn: the last-known ones.
+            probe.limits = self
+                .inner
+                .store()
+                .latest_rate_limit(provider, &account.id)?
+                .map(|(r, _)| r);
+        }
         Ok(probe)
     }
 

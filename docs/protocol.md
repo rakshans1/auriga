@@ -37,13 +37,13 @@ the Rust types disagree, the types win and this page is a bug.
 | `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. |
 | `session.fork` | `{session}` | – | Not implemented yet (`not_implemented`). |
 | `turn.start` | `{session, input: {text}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
-| `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in). Starts a turn when idle. |
+| `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in; Codex: `turn/steer`). Starts a turn when idle. |
 | `turn.interrupt` | `{session}` | `{interrupted}` | Stops the running turn: pending requests are withdrawn, queued turns dropped, the CLI asked to stop; killed after 10 s if it does not. `false` when nothing ran. |
 | `request.respond` | `{request_id, decision, by?}` | `{request: Request}` | Answers a pending request. `by` names the answering client in the audit log. |
 | `events.subscribe` | `{filter?: {sessions?, types?}, after_cursor?}` | `{subscription, cursor}` | Streams `event` notifications. With `after_cursor`, first replays every stored event with a larger cursor (`0` = everything), then goes live without gaps or duplicates. Without it, live only. |
 | `events.unsubscribe` | `{subscription}` | `{ok}` | |
 | `events.read` | `{session, after_seq?, limit?}` | `{events, more}` | Paged replay of one session by `seq` (limit default 500, max 5000). |
-| `usage.get` | `{provider, account?}` | `{provider, account, limits?, reported_at?}` | Last-known usage windows (Claude reports them during turns). |
+| `usage.get` | `{provider, account?}` | `{provider, account, limits?, reported_at?}` | Last-known usage windows (Claude reports them during turns; Codex during turns and in `providers.probe`). |
 | `stop_all` | – | `{stopped: SessionId[]}` | Interrupts every running turn and stops every CLI process. Sessions stay resumable. |
 | `daemon.status` | – | `DaemonStatus` | `version`, `protocol`, `pid`, `started_at`, `socket`, `data_dir`, `live_sessions`, `clients`, `cursor`. |
 
@@ -106,6 +106,9 @@ The five words frnk's sidebar uses:
 | `auto` | `auto` (the CLI's own classifier) | file edits inside `cwd` / `allow_dirs` |
 | `full` | `acceptEdits` | every approval except `always_ask` |
 
+- Codex maps the modes onto `approvalPolicy` + `sandboxPolicy` (`untrusted` + workspace-write for
+  `ask`/`auto_edits`, `on-request` + a network-less workspace-write sandbox for `auto`, `untrusted` +
+  full access for `full`); see [codex.md](codex.md#policy).
 - `always_ask`: command prefixes that are always asked, whatever the mode. auriga adds `git push`,
   `gh pr create`, `gh pr merge`, `gh release create`, `gh issue create`, `npm publish`,
   `cargo publish`. Claude gets them as `--settings {"permissions":{"ask":["Bash(git push:*)",…]}}`.

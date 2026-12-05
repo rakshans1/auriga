@@ -1,0 +1,24 @@
+[package]
+name = "auriga-driver-codex"
+description = "auriga driver for the codex CLI: JSON-RPC to `codex app-server`, one server per account"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+auriga-core.workspace = true
+auriga-protocol.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "fake-codex"
+path = "src/bin/fake-codex.rs"
+test = false
+
+[lints]
+workspace = true

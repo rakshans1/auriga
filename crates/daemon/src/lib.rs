@@ -6,6 +6,7 @@ pub mod server;
 
 use auriga_core::{ManagerConfig, SessionManager};
 use auriga_driver_claude::ClaudeDriver;
+use auriga_driver_codex::CodexDriver;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,7 +58,11 @@ pub fn drivers() -> Vec<Arc<dyn auriga_core::Driver>> {
         Some(b) => ClaudeDriver::with_bin(PathBuf::from(b)),
         None => ClaudeDriver::new(),
     };
-    vec![Arc::new(claude)]
+    let codex = match std::env::var_os("AURIGA_CODEX_BIN") {
+        Some(b) => CodexDriver::with_bin(PathBuf::from(b)),
+        None => CodexDriver::new(),
+    };
+    vec![Arc::new(claude), Arc::new(codex)]
 }
 
 /// Start the manager and serve until a signal (or stdin EOF in stdio mode).
