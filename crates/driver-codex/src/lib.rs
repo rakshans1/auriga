@@ -184,8 +184,20 @@ pub fn turn_overrides(spec: &SessionSpec) -> Value {
     p
 }
 
-fn text_input(text: &str) -> Value {
-    json!([{ "type": "text", "text": text, "text_elements": [] }])
+/// `UserInput[]` for `turn/start` / `turn/steer`: the text, then each image as a
+/// `localImage` (path) or an `image` with a `data:` URL (base64 only).
+pub fn turn_input(input: &Input) -> Value {
+    let mut items = vec![json!({ "type": "text", "text": input.text, "text_elements": [] })];
+    for img in &input.images {
+        items.push(match (&img.path, &img.data) {
+            (Some(p), _) => json!({ "type": "localImage", "path": p }),
+            (None, Some(d)) => {
+                json!({ "type": "image", "url": format!("data:{};base64,{d}", img.media_type) })
+            }
+            (None, None) => continue,
+        });
+    }
+    Value::Array(items)
 }
 
 /// A probe from `account/read`, `model/list` and `account/rateLimits/read` results.
@@ -553,7 +565,7 @@ impl Live for CodexLive {
     async fn start(&mut self, input: &Input) -> Result<(), Failure> {
         let mut params = self.overrides.clone();
         params["threadId"] = json!(self.thread);
-        params["input"] = text_input(&input.text);
+        params["input"] = turn_input(input);
         if let Some(binding) = &self.binding {
             binding
                 .observed
@@ -597,7 +609,7 @@ impl Live for CodexLive {
         let reply = self.server
             .call(
                 "turn/steer",
-                json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(&input.text) }),
+                json!({ "threadId": self.thread, "expectedTurnId": turn, "input": turn_input(input) }),
             )
             .await?;
         if let Some(binding) = &self.binding {

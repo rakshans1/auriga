@@ -422,3 +422,29 @@ async fn probe_reads_account_and_limits() {
     let providers = h.mgr.providers().await;
     assert_eq!(providers.providers[0].id.as_str(), "codex");
 }
+
+#[tokio::test]
+async fn image_input_goes_out_as_local_and_data_url_images() {
+    let h = harness().await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let input = Input::text("what is on screen")
+        .with_image(ImageInput::path("image/jpeg", "/tmp/frame.jpg"))
+        .with_image(ImageInput::base64("image/png", "AAAA"));
+    let mut seen = Vec::new();
+    h.mgr.start_turn(&id, input).await.unwrap();
+    until(&mut rx, &mut seen, is_terminal).await;
+    let log = h.log();
+    let start: serde_json::Value = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["method"] == "turn/start")
+        .unwrap();
+    assert_eq!(
+        start["params"]["input"],
+        serde_json::json!([
+            {"type":"text","text":"what is on screen","text_elements":[]},
+            {"type":"localImage","path":"/tmp/frame.jpg"},
+            {"type":"image","url":"data:image/png;base64,AAAA"}
+        ])
+    );
+}

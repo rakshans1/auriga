@@ -358,13 +358,47 @@ pub fn probe_from_initialize(resp: &Value, account: AccountId) -> Probe {
 
 /// The user message line for a turn.
 pub fn user_message(text: &str, uuid: &str) -> Value {
+    user_message_with(text, &[], uuid)
+}
+
+/// A stream-json user message: one `image` block per attachment (base64), then the text.
+pub fn user_message_with(text: &str, images: &[Value], uuid: &str) -> Value {
+    let mut content: Vec<Value> = images.to_vec();
+    content.push(json!({ "type": "text", "text": text }));
     json!({
         "type": "user",
         "session_id": "",
-        "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        "message": { "role": "user", "content": content },
         "parent_tool_use_id": null,
         "uuid": uuid,
     })
+}
+
+/// A Messages-API `image` content block; a path-only image is read and encoded here.
+pub fn image_block(image: &ImageInput) -> Result<Value, Failure> {
+    use base64::Engine as _;
+    let data = match (&image.data, &image.path) {
+        (Some(d), _) => d.clone(),
+        (None, Some(p)) => {
+            let bytes = std::fs::read(p).map_err(|e| {
+                Failure::new(
+                    FailureClass::ProviderError,
+                    format!("cannot read image {p}: {e}"),
+                )
+            })?;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        }
+        (None, None) => {
+            return Err(Failure::new(
+                FailureClass::ProviderError,
+                "image input has neither data nor path",
+            ));
+        }
+    };
+    Ok(json!({
+        "type": "image",
+        "source": { "type": "base64", "media_type": image.media_type, "data": data },
+    }))
 }
 
 struct ClaudeLive {
@@ -375,12 +409,18 @@ struct ClaudeLive {
 
 impl ClaudeLive {
     fn send_user(&mut self, input: &Input) -> Result<(), Failure> {
+        let images = input
+            .images
+            .iter()
+            .map(image_block)
+            .collect::<Result<Vec<_>, _>>()?;
         let uuid = uuid::Uuid::new_v4().to_string();
         self.mapper
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sent_user(uuid.clone());
-        self.proc.send(&user_message(&input.text, &uuid))
+        self.proc
+            .send(&user_message_with(&input.text, &images, &uuid))
     }
 }
 

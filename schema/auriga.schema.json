@@ -1043,6 +1043,33 @@
       ],
       "type": "object"
     },
+    "ImageInput": {
+      "description": "One image attached to an [`Input`]: base64 bytes, a local file path, or both.",
+      "properties": {
+        "data": {
+          "description": "The image bytes, base64 (standard alphabet, padded).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "media_type": {
+          "description": "`image/jpeg`, `image/png`, `image/gif` or `image/webp`.",
+          "type": "string"
+        },
+        "path": {
+          "description": "An absolute path to the image file on the machine the CLI runs on.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "media_type"
+      ],
+      "type": "object"
+    },
     "ImportRef": {
       "additionalProperties": false,
       "properties": {
@@ -1093,6 +1120,13 @@
     "Input": {
       "description": "What the user sends into a turn.",
       "properties": {
+        "images": {
+          "description": "Images sent with the text, in order. Drivers that cannot carry images\nfail the turn with `unsupported` instead of dropping them.",
+          "items": {
+            "$ref": "#/$defs/ImageInput"
+          },
+          "type": "array"
+        },
         "text": {
           "type": "string"
         }

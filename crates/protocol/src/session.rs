@@ -152,11 +152,55 @@ impl Policy {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Input {
     pub text: String,
+    /// Images sent with the text, in order. Drivers that cannot carry images
+    /// fail the turn with `unsupported` instead of dropping them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageInput>,
 }
 
 impl Input {
     pub fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into() }
+        Self {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    /// Adds an image to the input.
+    pub fn with_image(mut self, image: ImageInput) -> Self {
+        self.images.push(image);
+        self
+    }
+}
+
+/// One image attached to an [`Input`]: base64 bytes, a local file path, or both.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ImageInput {
+    /// `image/jpeg`, `image/png`, `image/gif` or `image/webp`.
+    pub media_type: String,
+    /// The image bytes, base64 (standard alphabet, padded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
+    /// An absolute path to the image file on the machine the CLI runs on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl ImageInput {
+    pub fn base64(media_type: impl Into<String>, data: impl Into<String>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: Some(data.into()),
+            path: None,
+        }
+    }
+
+    pub fn path(media_type: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            media_type: media_type.into(),
+            data: None,
+            path: Some(path.into()),
+        }
     }
 }
 

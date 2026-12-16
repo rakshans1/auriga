@@ -588,3 +588,33 @@ async fn probe_and_missing_binary() {
     });
     assert_eq!(failure.unwrap().class, FailureClass::NotInstalled);
 }
+
+#[tokio::test]
+async fn image_input_goes_out_as_base64_image_blocks() {
+    let h = harness(&[]).await;
+    let (id, mut rx) = h.session(PolicyMode::Ask).await;
+    let file = h.work.join("shot.png");
+    std::fs::write(&file, b"PNGBYTES").unwrap();
+    let input = Input::text("what is on screen")
+        .with_image(ImageInput::base64("image/jpeg", "AAAA"))
+        .with_image(ImageInput::path("image/png", file.display().to_string()));
+    let mut seen = Vec::new();
+    h.mgr.start_turn(&id, input).await.unwrap();
+    let end = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(terminal_status(&end), TurnStatus::Completed);
+    let stdin = std::fs::read_to_string(&h.log).unwrap();
+    let user: serde_json::Value = stdin
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["type"] == "user")
+        .unwrap();
+    let content = &user["message"]["content"];
+    assert_eq!(
+        content[0],
+        serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"AAAA"}})
+    );
+    // "PNGBYTES" in base64, read from the path.
+    assert_eq!(content[1]["source"]["data"], "UE5HQllURVM=");
+    assert_eq!(content[1]["source"]["media_type"], "image/png");
+    assert_eq!(content[2]["text"], "what is on screen");
+}

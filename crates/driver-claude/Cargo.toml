@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 auriga-core.workspace = true
 auriga-protocol.workspace = true
 async-trait.workspace = true

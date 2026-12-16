@@ -466,3 +466,18 @@ async fn probe_and_steer() {
     h.mgr.interrupt(&id).await.unwrap();
     until(&mut rx, &mut seen, is_terminal).await;
 }
+
+#[tokio::test]
+async fn image_input_is_unsupported() {
+    let h = harness().await;
+    let (id, mut rx) = h.session(PolicyMode::Ask, Some("fake-2")).await;
+    let mut seen = Vec::new();
+    let input = Input::text("hello").with_image(ImageInput::base64("image/png", "AAAA"));
+    h.mgr.start_turn(&id, input).await.unwrap();
+    let end = until(&mut rx, &mut seen, is_terminal).await;
+    assert_eq!(
+        terminal(&end),
+        (TurnStatus::Failed, Some(FailureClass::ProviderError))
+    );
+    assert!(!h.stdin().contains("session/prompt"));
+}

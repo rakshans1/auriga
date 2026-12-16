@@ -22,6 +22,15 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 
+fn validate_strict_input(input: &Input) -> Result<()> {
+    if input.images.is_empty() {
+        return Ok(());
+    }
+    Err(CoreError::InvalidParams(
+        "strict Codex history verification supports text inputs only".into(),
+    ))
+}
+
 /// Runtime configuration.
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
@@ -304,6 +313,11 @@ impl SessionManager {
                 "home requires strict_resume".into(),
             ));
         }
+        if p.strict_resume
+            && let Some(input) = p.input.as_ref()
+        {
+            validate_strict_input(input)?;
+        }
         let input = p.input.take();
         let info = self.new_session(p)?;
         if info.strict_resume {
@@ -398,6 +412,7 @@ impl SessionManager {
         let mut live = sess.live.lock().await;
         let info = inner.info(id)?;
         if info.strict_resume {
+            validate_strict_input(&input)?;
             inner.verify_live_binding(&info)?;
             if info.state != SessionState::Working
                 || !info.history_commitment.is_some_and(|h| h.pending)
@@ -715,6 +730,7 @@ impl Inner {
         }
         // Only the targeted API may steer a strict session.
         if info.strict_resume {
+            validate_strict_input(&input)?;
             if steer {
                 return Err(CoreError::InvalidParams(
                     "strict steer requires expected_turn_id".into(),
@@ -793,6 +809,7 @@ impl Inner {
             self.finish_turn(&sess, &turn, TurnStatus::Failed, Some(f), None);
             return;
         }
+        let images = input.images;
         let text = match sess.rt().pending_prefix.take() {
             Some(prefix) => format!("{prefix}{}", input.text),
             None => input.text,
@@ -808,7 +825,7 @@ impl Inner {
                         Ok(())
                     };
                     match ready {
-                        Ok(()) => l.start(&Input::text(text)).await,
+                        Ok(()) => l.start(&Input { text, images }).await,
                         Err(e) => Err(Failure::new(FailureClass::ResumeLost, e.to_string())),
                     }
                 }

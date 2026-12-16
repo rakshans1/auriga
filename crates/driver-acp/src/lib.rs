@@ -590,6 +590,7 @@ impl Live for AcpLive {
             .agent
             .prompt_id_meta
             .then(|| format!("{}-{}", self.nonce, self.prompts));
+        reject_images(input)?;
         let id = self.conn.next_id();
         self.mapper
             .lock()
@@ -603,6 +604,7 @@ impl Live for AcpLive {
     }
 
     async fn steer(&mut self, input: &Input) -> Result<(), Failure> {
+        reject_images(input)?;
         match self.agent.steer {
             Steer::Unsupported => Err(Failure::new(
                 FailureClass::ProviderError,
@@ -658,5 +660,17 @@ impl Live for AcpLive {
     async fn close(mut self: Box<Self>) -> Result<(), Failure> {
         self.conn.shutdown().await;
         Ok(())
+    }
+}
+
+/// ACP prompts carry text only here; an image fails loudly instead of being dropped.
+fn reject_images(input: &Input) -> Result<(), Failure> {
+    if input.images.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            FailureClass::ProviderError,
+            "unsupported: the ACP driver does not send image input",
+        ))
     }
 }
