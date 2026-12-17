@@ -240,13 +240,34 @@ async fn handshake(
         }
         let result = server.call("thread/start", params).await?;
         let path = identity(spec, check, &result, true)?;
-        let fresh = history(server, &result, check).await?;
+        // Codex 0.177 advertises paginated history on an empty thread/start
+        // but refuses turns/list until the first rollout is materialized.
+        // Only this brand-new writer can prove emptiness without a list RPC.
+        let thread = &result["thread"];
+        let deferred = thread["historyMode"] == "paginated"
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        let fresh = if deferred {
+            if !thread["turns"].as_array().is_some_and(Vec::is_empty)
+                || !thread["nextCursor"].is_null()
+                || !result["nextCursor"].is_null()
+                || thread["preview"] != ""
+            {
+                return Err(lost("unverified deferred Codex history"));
+            }
+            History::default()
+        } else {
+            history(server, &result, check).await?
+        };
         if fresh.last().is_some() {
             return Err(lost("fresh Codex thread returned existing messages"));
         }
-        let commitment = fresh.commitment(
-            rollout(&path, None, true, reported(&result["thread"]["id"])?, None).await?,
-        );
+        let bytes = rollout(&path, None, true, reported(&result["thread"]["id"])?, None).await?;
+        if deferred && bytes.0 != 0 {
+            return Err(lost("deferred Codex history changed during start"));
+        }
+        let commitment = fresh.commitment(bytes);
         (result, path, commitment)
     };
     if check.source_policy.is_some() {

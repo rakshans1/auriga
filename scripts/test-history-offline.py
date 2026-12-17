@@ -28,7 +28,7 @@ def daemon(root):
                           stdout=subprocess.PIPE, text=True, start_new_session=True) as p:
         def call(method, params, reject=False):
             assert method in {"daemon.status", "session.import", "session.import.status",
-                              "session.verify", "session.get", "session.close"}
+                              "session.verify", "session.get", "session.close", "session.create"}
             key = str(uuid.uuid4())
             msg = dict(jsonrpc="2.0", id=key, method=method, params=params)
             print(json.dumps(msg), file=p.stdin, flush=True)
@@ -82,6 +82,21 @@ def seed(root):
                 policy=dict(mode="ask", network=False))
 
 
+def fresh(root):
+    (root / ".codex").mkdir()
+    with daemon(root) as rpc:
+        session = rpc("session.create", dict(provider="codex", strict_resume=True, cwd=str(root),
+                      policy=dict(mode="ask", network=False), source_policy="read_only_on_request"))["session"]
+        assert session["live"] and session["turns"] == 0
+        assert session["history_commitment"]["turn_count"] == 0
+        ref = {"session": session["id"]}
+        if not Path(session["path"]).exists():
+            rpc("session.verify", ref, reject=True)
+            current = rpc("session.get", ref)["session"]
+            assert current["live"] and current["native_id"] == session["native_id"]
+        assert rpc("session.close", ref)["state"] == "ended"
+
+
 def exercise(root):
     source = seed(root)
     path = Path(source["path"])
@@ -116,8 +131,13 @@ if __name__ == "__main__":
     def timeout(*_):
         raise TimeoutError("offline test timed out")
 
+    if not __debug__:
+        raise RuntimeError("the proof requires assertions")
     signal.signal(signal.SIGALRM, timeout)
     signal.alarm(60)
+    with tempfile.TemporaryDirectory() as tmp:
+        fresh(Path(tmp).resolve())
+    print("PASS offline fresh strict create and release without a prompt")
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(tmp).resolve())
     print("PASS offline strict import, live and cold verification, substitutions and release")
