@@ -143,6 +143,13 @@
     },
     "DaemonStatus": {
       "properties": {
+        "capabilities": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "clients": {
           "format": "uint32",
           "minimum": 0,
@@ -2181,6 +2188,12 @@
           "description": "Extra environment variables for this session's CLI, set after auriga's own (an API-key\nvariable is dropped unless the policy allows keys). Kept for resumes.",
           "type": "object"
         },
+        "home": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "input": {
           "anyOf": [
             {
@@ -2213,6 +2226,10 @@
         },
         "provider": {
           "$ref": "#/$defs/ProviderId"
+        },
+        "strict_resume": {
+          "description": "Require verified Codex identity and never fall back to a fresh thread.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -2264,6 +2281,72 @@
       "description": "An auriga session (`ses_…`). Stable across process restarts and resumes.",
       "type": "string"
     },
+    "SessionImportParams": {
+      "additionalProperties": false,
+      "properties": {
+        "account": {
+          "$ref": "#/$defs/AccountId"
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "effort": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_last_turn_id": {
+          "type": "string"
+        },
+        "expected_turn_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "home": {
+          "type": "string"
+        },
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "model": {
+          "type": "string"
+        },
+        "native_id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy",
+          "default": {
+            "mode": "ask"
+          }
+        },
+        "provider": {
+          "$ref": "#/$defs/ProviderId"
+        }
+      },
+      "required": [
+        "provider",
+        "account",
+        "home",
+        "cwd",
+        "native_id",
+        "path",
+        "model",
+        "expected_turn_count",
+        "expected_last_turn_id"
+      ],
+      "type": "object"
+    },
     "SessionInfo": {
       "description": "A session as `session.get` / `session.list` report it.",
       "properties": {
@@ -2289,6 +2372,26 @@
           },
           "description": "Extra environment variables for the session's CLI (`session.create {env}`).",
           "type": "object"
+        },
+        "expected_last_turn_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expected_turn_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "home": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "id": {
           "$ref": "#/$defs/SessionId"
@@ -2333,6 +2436,12 @@
             "null"
           ]
         },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "pending_requests": {
           "format": "uint32",
           "minimum": 0,
@@ -2346,6 +2455,10 @@
         },
         "state": {
           "$ref": "#/$defs/SessionState"
+        },
+        "strict_resume": {
+          "description": "Require verified Codex identity and never fall back to a fresh thread.",
+          "type": "boolean"
         },
         "title": {
           "description": "First words of the first input.",
@@ -2730,6 +2843,12 @@
       "result": "SessionCreateResult"
     },
     {
+      "doc": "Verify and adopt an idle Codex thread without sending a turn.",
+      "method": "session.import",
+      "params": "SessionImportParams",
+      "result": "SessionCreateResult"
+    },
+    {
       "doc": "Reopen an ended session. The CLI process starts lazily on the next turn.",
       "method": "session.resume",
       "params": "SessionRef",
@@ -2851,6 +2970,7 @@
     "SessionCreateParams",
     "SessionCreateResult",
     "SessionDetail",
+    "SessionImportParams",
     "SessionInfo",
     "SessionListParams",
     "SessionListResult",

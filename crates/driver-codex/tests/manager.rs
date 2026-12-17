@@ -55,6 +55,8 @@ impl Harness {
         let created = self
             .mgr
             .create_session(SessionCreateParams {
+                strict_resume: false,
+                home: None,
                 provider: "codex".into(),
                 account: None,
                 cwd: self.work.display().to_string(),

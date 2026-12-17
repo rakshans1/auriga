@@ -12,13 +12,28 @@ use std::path::Path;
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("sqlite: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
+    #[error("Codex thread already belongs to another session")]
+    NativeOwned,
+    #[error("strict sessions require a bound Codex thread")]
+    InvalidBinding,
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("not found: {0}")]
     NotFound(String),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        match error {
+            rusqlite::Error::SqliteFailure(_, Some(ref message)) if message == "native_owned" => {
+                Self::NativeOwned
+            }
+            other => Self::Sqlite(other),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
@@ -38,6 +53,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     policy TEXT NOT NULL,
     labels TEXT NOT NULL,
     env TEXT,
+    strict_resume INTEGER NOT NULL DEFAULT 0,
+    home TEXT,
+    path TEXT,
+    expected_turn_count INTEGER,
+    expected_last_turn_id TEXT,
     state TEXT NOT NULL,
     limited TEXT,
     title TEXT,
@@ -119,34 +139,93 @@ impl Store {
         Self::init(Connection::open_in_memory()?)
     }
 
-    fn init(conn: Connection) -> Result<Self> {
+    fn init(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA)?;
-        // Stores made before per-session env.
-        let has_env: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('sessions') WHERE name = 'env'",
-            [],
-            |r| r.get(0),
-        )?;
-        if has_env == 0 {
-            conn.execute_batch("ALTER TABLE sessions ADD COLUMN env TEXT")?;
+        // Serialize schema checks and upgrades across connections opening an old database.
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(SCHEMA)?;
+        for (column, definition) in [
+            ("env", "TEXT"),
+            ("strict_resume", "INTEGER NOT NULL DEFAULT 0"),
+            ("home", "TEXT"),
+            ("path", "TEXT"),
+            ("expected_turn_count", "INTEGER"),
+            ("expected_last_turn_id", "TEXT"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
+                [column],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE sessions ADD COLUMN {column} {definition}"
+                ))?;
+            }
         }
-        conn.execute(
+        // An account alias can point at the same Codex home. Key ownership by thread, even
+        // across accounts. Existing non-strict sessions keep their original semantics.
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS active_codex_threads ON sessions(native_id COLLATE NOCASE)
+             WHERE provider = 'codex' AND state <> 'ended';
+             CREATE TRIGGER IF NOT EXISTS strict_binding BEFORE UPDATE OF native_id, state ON sessions
+             WHEN OLD.strict_resume AND (OLD.native_id IS NOT NEW.native_id
+                                         OR (OLD.state = 'ended' AND NEW.state <> 'ended'))
+             BEGIN SELECT RAISE(ABORT, 'strict session cannot be rebound or reopened'); END;"
+        )?;
+        // SQLite serializes the conflict check with the write. Check regular sessions too,
+        // including late native IDs and reopens, so neither side can bypass an active claim.
+        for (name, action) in [
+            ("insert", "INSERT"),
+            ("update", "UPDATE OF native_id, state"),
+        ] {
+            tx.execute_batch(&format!(
+                "CREATE TRIGGER IF NOT EXISTS codex_owner_{name} BEFORE {action} ON sessions
+                 WHEN NEW.provider = 'codex' AND NEW.state <> 'ended' AND NEW.native_id IS NOT NULL
+                   AND EXISTS (SELECT 1 FROM sessions
+                               WHERE provider = 'codex' AND state <> 'ended'
+                               AND native_id = NEW.native_id COLLATE NOCASE AND id <> NEW.id
+                               AND (strict_resume OR NEW.strict_resume))
+                 BEGIN SELECT RAISE(ABORT, 'native_owned'); END;"
+            ))?;
+        }
+        tx.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
         )?;
+        tx.commit()?;
         Ok(Self { conn })
     }
 
     // ---- sessions ----
 
+    /// Preflight before contacting Codex. The triggers also check at commit time.
+    pub fn native_owned(&self, native_id: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE provider = 'codex' AND state <> 'ended'
+                           AND native_id = ?1 COLLATE NOCASE)",
+            [native_id],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn insert_session(&self, s: &SessionInfo) -> Result<()> {
+        if s.strict_resume
+            && (s.provider.as_str() != "codex"
+                || s.native_id.as_deref().is_none_or(str::is_empty)
+                || s.home.as_deref().is_none_or(str::is_empty)
+                || s.path.as_deref().is_none_or(str::is_empty)
+                || s.expected_turn_count.is_some() != s.expected_last_turn_id.is_some())
+        {
+            return Err(StoreError::InvalidBinding);
+        }
         self.conn.execute(
-            "INSERT INTO sessions (id, provider, account, native_id, cwd, model, effort, policy, labels, state, limited, title, created_at, updated_at, env)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO sessions (id, provider, account, native_id, cwd, model, effort, policy, labels, state, limited, title, created_at, updated_at, env,
+             strict_resume, home, path, expected_turn_count, expected_last_turn_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 s.id.as_str(),
                 s.provider.as_str(),
@@ -165,6 +244,11 @@ impl Store {
                 (!s.env.is_empty())
                     .then(|| serde_json::to_string(&s.env))
                     .transpose()?,
+                s.strict_resume,
+                s.home,
+                s.path,
+                s.expected_turn_count,
+                s.expected_last_turn_id,
             ],
         )?;
         Ok(())
@@ -569,7 +653,7 @@ const SESSION_SELECT: &str = "SELECT s.id, s.provider, s.account, s.native_id, s
     (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
     (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id AND r.state = 'pending'),
     (SELECT COALESCE(MAX(cursor), 0) FROM events e WHERE e.session_id = s.id),
-    s.env
+    s.env, s.strict_resume, s.home, s.path, s.expected_turn_count, s.expected_last_turn_id
     FROM sessions s";
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInfo>> {
@@ -584,6 +668,11 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
             provider: ProviderId(r.get(1)?),
             account: AccountId(r.get(2)?),
             native_id: r.get(3)?,
+            strict_resume: r.get(18)?,
+            home: r.get(19)?,
+            path: r.get(20)?,
+            expected_turn_count: r.get(21)?,
+            expected_last_turn_id: r.get(22)?,
             cwd: r.get(4)?,
             model: r.get(5)?,
             effort: r.get(6)?,
@@ -660,6 +749,11 @@ mod tests {
             provider: "claude".into(),
             account: "default".into(),
             native_id: None,
+            strict_resume: false,
+            home: None,
+            path: None,
+            expected_turn_count: None,
+            expected_last_turn_id: None,
             cwd: "/tmp".into(),
             model: None,
             effort: None,
@@ -676,6 +770,117 @@ mod tests {
             live: false,
             last_cursor: 0,
         }
+    }
+
+    fn adopted(id: &str) -> SessionInfo {
+        SessionInfo {
+            provider: "codex".into(),
+            native_id: Some("thread-1".into()),
+            strict_resume: true,
+            home: Some("/example/codex".into()),
+            path: Some("/example/codex/sessions/rollout.jsonl".into()),
+            expected_turn_count: Some(3),
+            expected_last_turn_id: Some("turn-3".into()),
+            ..session(id)
+        }
+    }
+
+    #[test]
+    fn upgrades_legacy_sessions_and_persists_strict_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE sessions (
+                id TEXT PRIMARY KEY, provider TEXT, account TEXT, native_id TEXT,
+                cwd TEXT, model TEXT, effort TEXT, policy TEXT, labels TEXT,
+                state TEXT, limited TEXT, title TEXT, created_at TEXT, updated_at TEXT
+             );
+             INSERT INTO sessions VALUES (
+                'old','codex','default','existing','/tmp',NULL,NULL,'{}','{}',
+                'idle',NULL,NULL,'now','now'
+             );",
+            )
+            .unwrap();
+        drop(legacy);
+        let st = Store::open(&path).unwrap();
+        let old = st.get_session(&"old".into()).unwrap().unwrap();
+        assert!(!old.strict_resume && old.home.is_none() && old.env.is_empty());
+        assert!(st.native_owned("existing").unwrap());
+        let strict = adopted("new");
+        st.insert_session(&strict).unwrap();
+        drop(st);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.get_session(&strict.id).unwrap().unwrap(), strict);
+        assert!(reopened.native_owned("thread-1").unwrap());
+        assert!(reopened.clear_native(&strict.id).is_err());
+        assert!(reopened.set_native(&strict.id, "other", None).is_err());
+        assert_eq!(reopened.get_session(&strict.id).unwrap().unwrap(), strict);
+    }
+
+    #[test]
+    fn strict_ownership_covers_legacy_writers_and_release() {
+        let st = Store::open_in_memory().unwrap();
+        let strict = adopted("strict");
+        let mut regular = session("regular");
+        regular.provider = "codex".into();
+        regular.native_id = Some("THREAD-1".into());
+        st.insert_session(&regular).unwrap();
+        assert!(matches!(
+            st.insert_session(&strict),
+            Err(StoreError::NativeOwned)
+        ));
+        st.set_session_state(&regular.id, SessionState::Ended, None, "t")
+            .unwrap();
+        st.insert_session(&strict).unwrap();
+        assert!(matches!(
+            st.set_session_state(&regular.id, SessionState::Idle, None, "t"),
+            Err(StoreError::NativeOwned)
+        ));
+        let other = SessionInfo {
+            provider: "codex".into(),
+            ..session("other")
+        };
+        st.insert_session(&other).unwrap();
+        assert!(matches!(
+            st.set_native(&other.id, "thread-1", None),
+            Err(StoreError::NativeOwned)
+        ));
+        st.set_session_state(&strict.id, SessionState::Ended, None, "t")
+            .unwrap();
+        assert!(!st.native_owned("thread-1").unwrap());
+        assert!(
+            st.set_session_state(&strict.id, SessionState::Idle, None, "t")
+                .is_err()
+        );
+        st.set_session_state(&regular.id, SessionState::Idle, None, "t")
+            .unwrap();
+    }
+
+    #[test]
+    fn simultaneous_imports_cannot_both_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let barrier = std::sync::Barrier::new(2);
+        let first = Store::open(&path).unwrap();
+        let second = Store::open(&path).unwrap();
+        assert!(!first.native_owned("thread-1").unwrap());
+        assert!(!second.native_owned("thread-1").unwrap());
+        std::thread::scope(|scope| {
+            let race = |store: Store, id: &str| {
+                let mut info = adopted(id);
+                info.account = id.into();
+                barrier.wait();
+                store.insert_session(&info)
+            };
+            let a = scope.spawn(move || race(first, "a"));
+            let b = race(second, "b");
+            assert!(matches!(
+                (a.join().unwrap(), b),
+                (Ok(()), Err(StoreError::NativeOwned)) | (Err(StoreError::NativeOwned), Ok(()))
+            ));
+        });
     }
 
     #[test]

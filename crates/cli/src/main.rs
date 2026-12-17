@@ -306,6 +306,8 @@ async fn command(c: &mut Client, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 .call(
                     "session.create",
                     SessionCreateParams {
+                        strict_resume: false,
+                        home: None,
                         provider: provider_id(&provider),
                         account: account.map(Into::into),
                         cwd: cwd.display().to_string(),

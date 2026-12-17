@@ -110,6 +110,11 @@ fn policy_defaults() {
 #[test]
 fn flattened_fields_never_collide() {
     let info = SessionInfo {
+        strict_resume: false,
+        home: None,
+        path: None,
+        expected_turn_count: None,
+        expected_last_turn_id: None,
         id: "ses_1".into(),
         provider: "claude".into(),
         account: "default".into(),

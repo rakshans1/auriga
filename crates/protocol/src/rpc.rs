@@ -191,6 +191,12 @@ pub const METHODS: &[(&str, &str, &str, &str)] = &[
         "Create a session; with `input`, start its first turn.",
     ),
     (
+        "session.import",
+        "SessionImportParams",
+        "SessionCreateResult",
+        "Verify and adopt an idle Codex thread without sending a turn.",
+    ),
+    (
         "session.resume",
         "SessionRef",
         "SessionInfo",
@@ -361,6 +367,11 @@ pub struct AccountsAddParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionCreateParams {
+    /// Require verified Codex identity and never fall back to a fresh thread.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub strict_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
     pub provider: ProviderId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<AccountId>,
@@ -380,6 +391,26 @@ pub struct SessionCreateParams {
     /// Start the first turn right away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<Input>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionImportParams {
+    pub provider: ProviderId,
+    pub account: AccountId,
+    pub home: String,
+    pub cwd: String,
+    pub native_id: String,
+    pub path: String,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    pub expected_turn_count: u64,
+    pub expected_last_turn_id: String,
+    #[serde(default)]
+    pub policy: Policy,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -533,6 +564,8 @@ pub struct StopAllResult {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct DaemonStatus {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub version: String,
     pub protocol: u32,
     pub pid: u32,

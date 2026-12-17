@@ -163,6 +163,17 @@ impl Input {
 /// A session as `session.get` / `session.list` report it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionInfo {
+    /// Require verified Codex identity and never fall back to a fresh thread.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_turn_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_last_turn_id: Option<String>,
     pub id: SessionId,
     pub provider: ProviderId,
     pub account: AccountId,

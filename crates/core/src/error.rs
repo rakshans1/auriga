@@ -34,6 +34,9 @@ impl From<CoreError> for RpcError {
             CoreError::InvalidParams(m) => RpcError::invalid_params(m),
             CoreError::NotImplemented(m) => RpcError::not_implemented(m),
             CoreError::Failure(f) => RpcError::failure(f),
+            CoreError::Store(auriga_store::StoreError::NativeOwned) => {
+                RpcError::invalid_state("Codex thread already owned")
+            }
             CoreError::Store(s) => RpcError::internal(s.to_string()),
         }
     }

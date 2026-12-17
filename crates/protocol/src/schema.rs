@@ -41,6 +41,7 @@ pub fn protocol_schema() -> Value {
         AccountsAddParams,
         Account,
         SessionCreateParams,
+        SessionImportParams,
         SessionCreateResult,
         SessionRef,
         SessionListParams,

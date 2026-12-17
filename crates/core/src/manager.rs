@@ -5,6 +5,7 @@
 //! `Sess.live` is an async mutex around the running [`Live`]. Lock order when both are
 //! needed: take what you need from `rt`, drop it, then lock `live`.
 
+mod strict;
 use crate::clock;
 use crate::driver::{Driver, DriverEvent, Live, ProbeSpec, SessionSpec};
 use crate::env::{self, EnvOptions};
@@ -71,12 +72,15 @@ struct Inner {
 
 struct Sess {
     id: SessionId,
+    lifecycle: AsyncMutex<()>,
     live: AsyncMutex<Option<Box<dyn Live>>>,
     rt: Mutex<Rt>,
 }
 
 #[derive(Default)]
 struct Rt {
+    owner: Option<std::fs::File>,
+    detach_failed: bool,
     /// Incremented on every process start; events and requests of older processes are stale.
     generation: u64,
     is_live: bool,
@@ -95,6 +99,14 @@ struct Rt {
 }
 
 impl Sess {
+    fn new(id: SessionId) -> Self {
+        Self {
+            id,
+            lifecycle: AsyncMutex::new(()),
+            live: AsyncMutex::new(None),
+            rt: Mutex::new(Rt::default()),
+        }
+    }
     fn rt(&self) -> MutexGuard<'_, Rt> {
         self.rt.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -236,7 +248,7 @@ impl SessionManager {
         Ok(a)
     }
 
-    pub async fn create_session(&self, p: SessionCreateParams) -> Result<SessionCreateResult> {
+    fn new_session(&self, p: SessionCreateParams) -> Result<SessionInfo> {
         let inner = &self.inner;
         inner.driver(&p.provider)?;
         let account = inner.account(&p.provider, p.account.as_ref())?;
@@ -248,7 +260,12 @@ impl SessionManager {
             )));
         }
         let now = clock::now();
-        let info = SessionInfo {
+        Ok(SessionInfo {
+            strict_resume: p.strict_resume,
+            home: p.home,
+            path: None,
+            expected_turn_count: None,
+            expected_last_turn_id: None,
             id: clock::new_id("ses").into(),
             provider: p.provider,
             account: account.id,
@@ -268,14 +285,33 @@ impl SessionManager {
             pending_requests: 0,
             live: false,
             last_cursor: 0,
-        };
+        })
+    }
+
+    pub async fn create_session(&self, mut p: SessionCreateParams) -> Result<SessionCreateResult> {
+        let inner = &self.inner;
+        if !p.strict_resume && p.home.is_some() {
+            return Err(CoreError::InvalidParams(
+                "home requires strict_resume".into(),
+            ));
+        }
+        let input = p.input.take();
+        let info = self.new_session(p)?;
+        if info.strict_resume {
+            let mut result = self.create_strict(info).await?;
+            if let Some(input) = input {
+                result.turn = Some(self.start_turn(&result.session.id, input).await?.turn);
+                result.session = inner.info(&result.session.id)?;
+            }
+            return Ok(result);
+        }
         inner.store().insert_session(&info)?;
         inner.emit(
             &info.id,
             None,
             EventBody::SessionCreated { info: info.clone() },
         );
-        let turn = match p.input {
+        let turn = match input {
             Some(input) => Some(self.start_turn(&info.id, input).await?.turn),
             None => None,
         };
@@ -308,14 +344,22 @@ impl SessionManager {
     pub fn resume_session(&self, id: &SessionId) -> Result<SessionInfo> {
         let info = self.inner.info(id)?;
         if info.state == SessionState::Ended {
-            self.inner.set_state(id, SessionState::Idle, None);
+            if info.strict_resume {
+                return Err(CoreError::InvalidState(
+                    "released strict sessions must be imported again".into(),
+                ));
+            }
+            self.inner.transition(id, SessionState::Idle, None)?;
         }
         self.inner.info(id)
     }
 
     pub async fn close_session(&self, id: &SessionId) -> Result<SessionInfo> {
-        self.inner.info(id)?;
+        let info = self.inner.info(id)?;
         let sess = self.inner.sess(id)?;
+        if info.strict_resume {
+            return self.inner.close_strict(&sess).await;
+        }
         self.inner.interrupt(&sess).await?;
         self.inner.stop_process(&sess, None).await;
         self.inner.set_state(id, SessionState::Ended, None);
@@ -411,6 +455,13 @@ impl SessionManager {
         }
     }
 
+    pub fn supports_strict_codex(&self) -> bool {
+        self.inner
+            .drivers
+            .get(&ProviderId::from("codex"))
+            .is_some_and(|d| d.supports_strict_resume())
+    }
+
     pub fn live_count(&self) -> usize {
         self.inner
             .sessions_map()
@@ -477,13 +528,7 @@ impl Inner {
         let mut map = self.sessions_map();
         Ok(map
             .entry(id.clone())
-            .or_insert_with(|| {
-                Arc::new(Sess {
-                    id: id.clone(),
-                    live: AsyncMutex::new(None),
-                    rt: Mutex::new(Rt::default()),
-                })
-            })
+            .or_insert_with(|| Arc::new(Sess::new(id.clone())))
             .clone())
     }
 
@@ -530,20 +575,28 @@ impl Inner {
     }
 
     fn set_state(&self, id: &SessionId, state: SessionState, limited: Option<Limited>) {
-        let current = self.store().get_session(id).ok().flatten();
-        if current
-            .as_ref()
-            .is_some_and(|c| c.state == state && c.limited == limited)
-        {
-            return;
-        }
-        if let Err(e) = self
-            .store()
-            .set_session_state(id, state, limited.as_ref(), &clock::now())
-        {
+        if let Err(e) = self.transition(id, state, limited) {
             eprintln!("auriga: failed to store state for {id}: {e}");
         }
+    }
+
+    fn transition(
+        &self,
+        id: &SessionId,
+        state: SessionState,
+        limited: Option<Limited>,
+    ) -> Result<()> {
+        let store = self.store();
+        if store
+            .get_session(id)?
+            .is_some_and(|c| c.state == state && c.limited == limited)
+        {
+            return Ok(());
+        }
+        store.set_session_state(id, state, limited.as_ref(), &clock::now())?;
+        drop(store);
         self.emit(id, None, EventBody::SessionState { state, limited });
+        Ok(())
     }
 
     fn notice(
@@ -573,18 +626,26 @@ impl Inner {
         input: Input,
         steer: bool,
     ) -> Result<TurnStartResult> {
+        let sess = self.sess(id)?;
+        let gate = sess.lifecycle.lock().await;
         let info = self.info(id)?;
         if info.state == SessionState::Ended {
             return Err(CoreError::InvalidState(format!(
                 "session {id} is ended; call session.resume first"
             )));
         }
-        let sess = self.sess(id)?;
+        // Only strict close serializes with turn admission.
+        if !info.strict_resume {
+            drop(gate);
+        }
         if steer {
             let current = sess.rt().current.clone();
             if let Some(turn) = current {
                 let mut live = sess.live.lock().await;
                 if let Some(l) = live.as_mut() {
+                    if info.strict_resume {
+                        self.verify_live_binding(&info)?;
+                    }
                     l.steer(&input).await.map_err(CoreError::Failure)?;
                     drop(live);
                     self.emit(
@@ -622,7 +683,7 @@ impl Inner {
             rt.current = Some(turn.clone());
             rt.interrupting = false;
         }
-        self.run_turn(sess, turn.clone(), input).await;
+        self.run_turn(sess.clone(), turn.clone(), input).await;
         Ok(TurnStartResult {
             turn,
             queued: false,
@@ -729,28 +790,14 @@ impl Inner {
 
     // ---- processes ----
 
-    async fn ensure_live(
-        self: &Arc<Self>,
-        sess: &Arc<Sess>,
-        turn: &TurnId,
-    ) -> std::result::Result<(), Failure> {
-        let mut live = sess.live.lock().await;
-        if live.is_some() {
-            return Ok(());
-        }
-        self.make_room(&sess.id).await;
-        let internal = |e: CoreError| Failure::new(FailureClass::ProviderError, e.to_string());
-        let info = self.info(&sess.id).map_err(internal)?;
-        let driver = self.driver(&info.provider).map_err(internal)?;
-        let account = self
-            .account(&info.provider, Some(&info.account))
-            .map_err(internal)?;
+    fn spec(&self, info: &SessionInfo) -> Result<SessionSpec> {
+        let account = self.account(&info.provider, Some(&info.account))?;
         let consumer = info
             .labels
             .get("consumer")
             .cloned()
             .unwrap_or_else(|| self.cfg.consumer.clone());
-        let mut spec = SessionSpec {
+        Ok(SessionSpec {
             session: info.id.clone(),
             cwd: PathBuf::from(&info.cwd),
             model: info.model.clone(),
@@ -759,7 +806,36 @@ impl Inner {
             account,
             resume: info.native_id.clone(),
             env: self.child_env(&consumer, info.policy.allow_api_keys, &info.env),
-        };
+        })
+    }
+
+    async fn ensure_live(
+        self: &Arc<Self>,
+        sess: &Arc<Sess>,
+        turn: &TurnId,
+    ) -> std::result::Result<(), Failure> {
+        let mut live = sess.live.lock().await;
+        if live.is_some() {
+            if sess.rt().owner.is_some() {
+                self.info(&sess.id)
+                    .and_then(|info| self.verify_live_binding(&info))
+                    .map_err(|e| Failure::new(FailureClass::ResumeLost, e.to_string()))?;
+            }
+            return Ok(());
+        }
+        self.make_room(&sess.id).await;
+        let internal = |e: CoreError| Failure::new(FailureClass::ProviderError, e.to_string());
+        let info = self.info(&sess.id).map_err(internal)?;
+        let driver = self.driver(&info.provider).map_err(internal)?;
+        if info.strict_resume {
+            let opened = self.reopen_strict(sess, &info).await.map_err(|e| match e {
+                CoreError::Failure(f) => f,
+                _ => Failure::new(FailureClass::ResumeLost, e.to_string()),
+            })?;
+            self.install(sess, &mut live, opened);
+            return Ok(());
+        }
+        let mut spec = self.spec(&info).map_err(internal)?;
         let opened = match driver.open(spec.clone()).await {
             Ok(o) => o,
             Err(f) if f.class == FailureClass::ResumeLost => {
@@ -795,6 +871,16 @@ impl Inner {
             }
             Err(f) => return Err(f),
         };
+        self.install(sess, &mut live, opened);
+        Ok(())
+    }
+
+    fn install(
+        self: &Arc<Self>,
+        sess: &Arc<Sess>,
+        live: &mut Option<Box<dyn Live>>,
+        opened: crate::Opened,
+    ) {
         let generation = {
             let mut rt = sess.rt();
             rt.generation += 1;
@@ -812,7 +898,6 @@ impl Inner {
             }
             inner.on_exit(&sess2, generation, None).await;
         });
-        Ok(())
     }
 
     /// Stop the least recently active idle process when the live cap is reached.
@@ -847,14 +932,33 @@ impl Inner {
 
     /// Stop the CLI process of a session, expecting its exit.
     async fn stop_process(&self, sess: &Arc<Sess>, notice: Option<&str>) {
+        let _ = self.detach(sess, notice).await;
+    }
+
+    async fn detach(&self, sess: &Arc<Sess>, notice: Option<&str>) -> Result<()> {
         let mut live = sess.live.lock().await;
-        let Some(l) = live.take() else { return };
-        {
+        let l = {
             let mut rt = sess.rt();
-            rt.closing_gen = Some(rt.generation);
+            if notice.is_some_and(|n| matches!(n, "evicted" | "idle_stopped"))
+                && rt.current.is_some()
+            {
+                return Ok(());
+            }
+            let Some(l) = live.take() else { return Ok(()) };
+            if rt.current.is_none() {
+                // A turn can arrive while unsubscribe is in flight. The old
+                // process exit must never complete that new turn.
+                rt.generation += 1;
+            } else {
+                rt.closing_gen = Some(rt.generation);
+            }
             rt.is_live = false;
+            l
+        };
+        if let Err(f) = l.close().await {
+            sess.rt().detach_failed = true;
+            return Err(f.into());
         }
-        let _ = l.close().await;
         drop(live);
         if let Some(code) = notice {
             let message = match code {
@@ -868,6 +972,7 @@ impl Inner {
             };
             self.notice(&sess.id, None, NoticeLevel::Info, code, message.into());
         }
+        Ok(())
     }
 
     async fn reap_idle(&self) {
@@ -952,8 +1057,12 @@ impl Inner {
                     .ok()
                     .flatten()
                     .and_then(|s| s.native_id);
-                if known.as_deref() != Some(native_id.as_str()) {
-                    let _ = self.store().set_native(id, &native_id, model.as_deref());
+                if known.as_deref() != Some(native_id.as_str())
+                    && self
+                        .store()
+                        .set_native(id, &native_id, model.as_deref())
+                        .is_ok()
+                {
                     self.emit(id, t, EventBody::SessionNative { native_id, model });
                 }
             }

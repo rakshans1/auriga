@@ -11,11 +11,16 @@
 //! - anything else: replies `echo: <text>`.
 //!
 //! `thread/resume` with `FAKE_CODEX_LOSE_RESUME=1` fails like a missing rollout.
+//! `FAKE_CODEX_THREAD=<file>` opts into one persisted synthetic thread per fixture. Seed the
+//! file with a thread/resume result, or leave it absent for thread/start. Use an isolated
+//! HOME and CODEX_HOME. An optional `resume` object overrides the result after thread/read.
+//! `FAKE_CODEX_FAIL_UNSUBSCRIBE=1` simulates a failed detach.
 //! `FAKE_CODEX_LOG=<file>` appends a `{"spawn":…}` line per process and every stdin line.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -28,6 +33,8 @@ struct ThreadState {
     interrupted: bool,
     steered: Vec<String>,
     tokens: u64,
+    input: String,
+    reply: String,
 }
 
 #[derive(Default)]
@@ -37,7 +44,20 @@ struct Shared {
     waiting: HashMap<u64, Sender<Value>>,
 }
 
+fn codex_home() -> PathBuf {
+    std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".codex")
+        })
+}
+
+fn read_fixture(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
 struct Fake {
+    fixture: Option<PathBuf>,
     shared: Mutex<Shared>,
     next: AtomicU64,
     req: AtomicU64,
@@ -64,6 +84,68 @@ impl Fake {
             self.next.fetch_add(1, Ordering::Relaxed),
             std::process::id()
         )
+    }
+
+    // Use a one-turn page to force the caller to fetch and validate later pages.
+    fn fixture_request(&self, path: &Path, method: &str, p: &Value) -> Result<Value, String> {
+        if method == "thread/start" {
+            let tid = self.id("");
+            let dir = codex_home().join("sessions");
+            let rollout = dir.join(format!("rollout-{tid}.jsonl"));
+            let result = json!({
+                "thread": { "id": tid, "cwd": p["cwd"], "path": rollout,
+                    "status": {"type":"idle"}, "turns": [] },
+                "model": p["model"].as_str().unwrap_or("fake-model"),
+                "reasoningEffort": p["config"]["model_reasoning_effort"].as_str().unwrap_or("high"),
+                "cwd": p["cwd"]
+            });
+            let mut state = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let mut file = std::fs::File::create_new(rollout).map_err(|e| e.to_string())?;
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"session_meta","payload":{"id":tid,"cwd":p["cwd"]}})
+            )
+            .map_err(|e| e.to_string())?;
+            writeln!(state, "{result}").map_err(|e| e.to_string())?;
+            return Ok(result);
+        }
+        let mut result = read_fixture(path)
+            .filter(|r| r["thread"]["id"] == p["threadId"])
+            .ok_or_else(|| format!("no rollout found for thread id {}", p["threadId"]))?;
+        if method == "thread/turns/list" {
+            let i = p["cursor"]
+                .as_str()
+                .unwrap_or("0")
+                .parse::<usize>()
+                .map_err(|e| e.to_string())?;
+            let turns = result["thread"]["turns"]
+                .as_array()
+                .ok_or("missing turns")?;
+            let turn = turns.get(i).ok_or("invalid cursor")?;
+            return Ok(
+                json!({"data":[turn], "nextCursor":(i+1<turns.len()).then(|| (i+1).to_string())}),
+            );
+        }
+        if method == "thread/resume" {
+            if let Some(resume) = result.get("resume") {
+                result = resume.clone();
+            }
+            if result["thread"]["status"]["type"] == "notLoaded" {
+                result["thread"]["status"]["type"] = json!("idle");
+            }
+        }
+        if result["thread"]["historyMode"] == "paginated" {
+            result["thread"]["turns"] = json!([]);
+        }
+        if method == "thread/read" {
+            return Ok(json!({"thread":result["thread"]}));
+        }
+        if result["cwd"].is_null() {
+            result["cwd"] = result["thread"]["cwd"].clone();
+        }
+        Ok(result)
     }
 
     /// Send a server request and wait for its answer (or an interrupt).
@@ -102,6 +184,7 @@ impl Fake {
     }
 
     fn message(&self, thread: &str, turn: &str, text: &str) {
+        lock(self).threads.get_mut(thread).expect("thread").reply = text.into();
         let id = self.id("msg_");
         let item = |t: &str| json!({ "type": "agentMessage", "id": id, "text": t, "phase": "final_answer", "memoryCitation": null, "delivery": null, "questions": null });
         notify(
@@ -124,6 +207,19 @@ impl Fake {
         let total = {
             let mut s = lock(self);
             let t = s.threads.get_mut(thread).expect("thread");
+            if let Some(path) = &self.fixture
+                && let Some(mut state) = read_fixture(path)
+                && state["thread"]["id"] == thread
+                && let Some(turns) = state["thread"]["turns"].as_array_mut()
+            {
+                turns.push(json!({
+                    "id":turn, "status":status, "itemsView":"full", "items":[
+                        {"type":"userMessage","content":[{"type":"text","text":t.input}]},
+                        {"type":"agentMessage","text":t.reply}
+                    ]
+                }));
+                std::fs::write(path, state.to_string()).expect("write synthetic thread");
+            }
             t.tokens += 100;
             t.turn = None;
             t.interrupted = false;
@@ -302,7 +398,7 @@ impl Fake {
         let thread_id = p["threadId"].as_str().unwrap_or_default().to_owned();
         match method {
             "initialize" => ok(
-                json!({ "userAgent": "auriga/0.167.0 (fake)", "codexHome": "/tmp/fake-codex", "platformFamily": "unix", "platformOs": "macos" }),
+                json!({ "userAgent": "auriga/0.167.0 (fake)", "codexHome": codex_home(), "platformFamily": "unix", "platformOs": "macos" }),
             ),
             "initialized" => {}
             "account/read" => ok(
@@ -312,12 +408,26 @@ impl Fake {
             "account/rateLimits/read" => ok(
                 json!({ "rateLimits": { "limitId": "codex", "primary": { "usedPercent": 42, "windowDurationMins": 10080, "resetsAt": 1796899482 }, "secondary": null } }),
             ),
-            "thread/start" | "thread/resume" => {
-                if method == "thread/resume"
-                    && std::env::var("FAKE_CODEX_LOSE_RESUME").as_deref() == Ok("1")
+            "thread/resume" if std::env::var("FAKE_CODEX_LOSE_RESUME").as_deref() == Ok("1") => {
+                err(format!("no rollout found for thread id {thread_id}"))
+            }
+            "thread/read" | "thread/turns/list" | "thread/start" | "thread/resume"
+                if self.fixture.is_some() =>
+            {
+                let result = match self.fixture_request(self.fixture.as_ref().unwrap(), method, p) {
+                    Ok(r) => r,
+                    Err(e) => return err(e),
+                };
+                if matches!(method, "thread/resume" | "thread/start")
+                    && let Some(tid) = result["thread"]["id"].as_str()
                 {
-                    return err(format!("no rollout found for thread id {thread_id}"));
+                    lock(self).threads.entry(tid.into()).or_default().cwd =
+                        result["cwd"].as_str().unwrap_or_default().into();
+                    notify("thread/started", json!({"thread": result["thread"]}));
                 }
+                ok(result);
+            }
+            "thread/start" | "thread/resume" => {
                 let tid = if method == "thread/start" {
                     self.id("thr")
                 } else {
@@ -330,6 +440,11 @@ impl Fake {
                 ok(
                     json!({ "thread": thread, "model": "fake-model", "modelProvider": "openai", "cwd": cwd, "approvalPolicy": p["approvalPolicy"], "sandbox": { "type": "workspaceWrite" } }),
                 );
+            }
+            "thread/unsubscribe"
+                if std::env::var("FAKE_CODEX_FAIL_UNSUBSCRIBE").as_deref() == Ok("1") =>
+            {
+                err("unsubscribe failed".into())
             }
             "thread/unsubscribe" => ok(json!({ "status": "unsubscribed" })),
             "turn/start" => {
@@ -345,6 +460,8 @@ impl Fake {
                         drop(s);
                         return err(format!("thread not found: {thread_id}"));
                     };
+                    t.input.clone_from(&text);
+                    t.reply.clear();
                     t.turn = Some(turn.clone());
                     t.interrupted = false;
                 }
@@ -397,13 +514,11 @@ fn main() {
     });
     if let Some(f) = &mut log {
         let keys = std::env::vars().any(|(k, _)| k.ends_with("_API_KEY"));
-        let _ = writeln!(
-            f,
-            "{}",
-            json!({ "spawn": std::process::id(), "api_key": keys, "codex_home": std::env::var("CODEX_HOME").ok() })
-        );
+        let spawn = json!({ "spawn": std::process::id(), "api_key": keys, "codex_home": std::env::var("CODEX_HOME").ok() });
+        let _ = f.write_all(format!("{spawn}\n").as_bytes());
     }
     let fake = Arc::new(Fake {
+        fixture: std::env::var_os("FAKE_CODEX_THREAD").map(PathBuf::from),
         shared: Mutex::default(),
         next: AtomicU64::new(1),
         req: AtomicU64::new(0),
@@ -411,7 +526,8 @@ fn main() {
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if let Some(f) = &mut log {
-            let _ = writeln!(f, "{line}");
+            // A strict detach can kill the process between writes. Append the newline in the same write.
+            let _ = f.write_all(format!("{line}\n").as_bytes());
         }
         let Ok(m) = serde_json::from_str::<Value>(&line) else {
             continue;

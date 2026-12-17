@@ -9,6 +9,8 @@ pub mod manager;
 pub mod policy;
 pub mod summary;
 
-pub use driver::{Driver, DriverEvent, Live, Opened, ProbeSpec, SessionSpec};
+pub use driver::{
+    Driver, DriverEvent, Live, Opened, ProbeSpec, SessionSpec, StrictCheck, StrictOpened,
+};
 pub use error::CoreError;
 pub use manager::{ManagerConfig, SessionManager};

@@ -53,6 +53,8 @@ impl Harness {
         let created = self
             .mgr
             .create_session(SessionCreateParams {
+                strict_resume: false,
+                home: None,
                 provider: "claude".into(),
                 account: None,
                 cwd: self.work.display().to_string(),
@@ -363,6 +365,8 @@ async fn session_env_reaches_the_cli_and_is_kept() {
     let created = h
         .mgr
         .create_session(SessionCreateParams {
+            strict_resume: false,
+            home: None,
             provider: "claude".into(),
             account: None,
             cwd: h.work.display().to_string(),
@@ -554,6 +558,8 @@ async fn probe_and_missing_binary() {
     assert!(!list.providers[0].installed);
     let created = mgr
         .create_session(SessionCreateParams {
+            strict_resume: false,
+            home: None,
             provider: "claude".into(),
             account: None,
             cwd: dir.path().display().to_string(),

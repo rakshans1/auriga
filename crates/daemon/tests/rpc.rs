@@ -151,3 +151,27 @@ async fn two_clients_share_sessions_and_replay() {
     let st: DaemonStatus = b.call("daemon.status", json!(null)).await.unwrap();
     assert_eq!(st.clients, 2);
 }
+
+#[tokio::test]
+async fn strict_codex_capability_and_import_wire_are_explicit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ManagerConfig::new(dir.path().join("data"));
+    cfg.path = Some("/nonexistent".into());
+    cfg.base_env = Some(vec![]);
+    let driver = auriga_driver_codex::CodexDriver::with_bin("/nonexistent/codex");
+    let mgr = SessionManager::start(cfg, vec![Arc::new(driver)])
+        .await
+        .unwrap();
+    let server = Server::new(mgr, None, dir.path().into());
+    let status = server.call("daemon.status", json!(null)).await.unwrap();
+    assert_eq!(status["capabilities"], json!(["codex.strict_resume.v1"]));
+    let identity = json!({"provider":"codex","cwd":dir.path(),"model":"example","account":"default",
+        "home":dir.path(),"native_id":"00000000-0000-7000-8000-000000000001","path":dir.path(),
+        "expected_turn_count":1,"expected_last_turn_id":"turn-1","input":{"text":"never send"}});
+    for method in ["session.create", "session.import"] {
+        let e = server.call(method, identity.clone()).await.unwrap_err();
+        assert_eq!(e.code, code::INVALID_PARAMS);
+    }
+    let sessions = server.call("session.list", json!({})).await.unwrap();
+    assert_eq!(sessions["sessions"], json!([]));
+}

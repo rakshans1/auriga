@@ -41,6 +41,22 @@ pub struct Opened {
     pub events: mpsc::UnboundedReceiver<DriverEvent>,
 }
 
+/// Independently supplied identity constraints for a strict open.
+#[derive(Debug, Clone)]
+pub struct StrictCheck {
+    pub home: String,
+    pub path: Option<String>,
+    /// Exact source history on import, required prefix on subsequent opens.
+    pub history: Option<(u64, String)>,
+    pub reopen: bool,
+}
+
+pub struct StrictOpened {
+    pub opened: Opened,
+    pub native_id: String,
+    pub path: String,
+}
+
 /// Normalised output of a driver. Turn ids, request ids and cursors are the manager's job.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DriverEvent {
@@ -97,6 +113,22 @@ pub trait Driver: Send + Sync {
     /// Start or resume a session. A resume the provider cannot honour fails with
     /// [`FailureClass::ResumeLost`]; the manager then opens a fresh one with a summary.
     async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure>;
+
+    fn supports_strict_resume(&self) -> bool {
+        false
+    }
+
+    /// Open only if the provider can prove the requested identity before any turn.
+    async fn open_strict(
+        &self,
+        _spec: SessionSpec,
+        _check: StrictCheck,
+    ) -> Result<StrictOpened, Failure> {
+        Err(Failure::new(
+            FailureClass::ProviderError,
+            "strict resume unsupported",
+        ))
+    }
 }
 
 #[async_trait]

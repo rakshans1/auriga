@@ -71,6 +71,8 @@ pub(crate) struct Server {
     stderr: Arc<Mutex<String>>,
     /// codex's version, from the `initialize` user agent.
     pub version: Option<String>,
+    /// Effective account home from the server handshake, verified before strict opens.
+    pub codex_home: Option<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -147,7 +149,11 @@ impl Server {
                     child.wait().await
                 }
             };
-            let _ = exit_tx.send(Some(status.ok().and_then(|s| s.code())));
+            // Only a successful wait confirms process termination. A wait error
+            // closes the channel and must not acknowledge a strict detach.
+            if let Ok(status) = status {
+                let _ = exit_tx.send(Some(status.code()));
+            }
         });
 
         let waiters: Arc<Waiters> = Arc::default();
@@ -198,6 +204,7 @@ impl Server {
             exited: exit_rx,
             stderr,
             version: None,
+            codex_home: None,
         };
         let init = server.call(
             "initialize",
@@ -227,6 +234,10 @@ impl Server {
                 ));
             }
         };
+        server.codex_home = resp
+            .get("codexHome")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         server.version = resp
             .get("userAgent")
             .and_then(Value::as_str)
@@ -326,6 +337,19 @@ impl Server {
 
     pub(crate) fn stderr_tail(&self) -> String {
         lock(&self.stderr).clone()
+    }
+
+    /// A strict session owns its server. Wait for the process before releasing its writer.
+    pub(crate) async fn stop_exclusive(&self) -> Result<(), Failure> {
+        self.kill();
+        let mut exited = self.exited.clone();
+        match tokio::time::timeout(crate::CLOSE_TIMEOUT, exited.wait_for(Option::is_some)).await {
+            Ok(Ok(_)) => Ok(()),
+            _ => Err(Failure::new(
+                FailureClass::Timeout,
+                "could not confirm Codex server exit",
+            )),
+        }
     }
 
     pub(crate) fn kill(&self) {

@@ -1,0 +1,268 @@
+//! Strict sessions are published only after Codex has proved their identity. The
+//! database owns the binding across restarts. An advisory lock also excludes
+//! concurrent strict owners using other stores under the same Codex home.
+use super::*;
+use crate::{Opened, StrictCheck};
+use std::fs::File;
+
+fn invalid(message: &str) -> CoreError {
+    CoreError::InvalidParams(message.into())
+}
+
+fn canonical(path: &str, directory: bool) -> Result<String> {
+    let p = Path::new(path);
+    if !p.is_absolute() || !(if directory { p.is_dir() } else { p.is_file() }) {
+        return Err(invalid("expected an existing absolute path"));
+    }
+    p.canonicalize()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .ok_or_else(|| invalid("cannot resolve strict session path"))
+}
+
+fn claim(home: &str, id: &str) -> Result<File> {
+    let uuid = uuid::Uuid::parse_str(id).map_err(|_| invalid("invalid Codex thread UUID"))?;
+    if uuid.is_nil() || uuid.to_string() != id {
+        return Err(invalid("expected a canonical nonzero Codex thread UUID"));
+    }
+    // Never unlink lock files: a competing opener could lock a different inode.
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(Path::new(home).join(format!(".auriga-{uuid}.lock")))
+        .map_err(|_| CoreError::InvalidState("cannot open Codex ownership lock".into()))?;
+    lock.try_lock()
+        .map_err(|_| CoreError::InvalidState("Codex thread already locked".into()))?;
+    Ok(lock)
+}
+
+impl SessionManager {
+    /// Verify and attach to existing history without issuing a turn.
+    pub async fn import_session(&self, p: SessionImportParams) -> Result<SessionCreateResult> {
+        if p.expected_turn_count == 0
+            || p.expected_last_turn_id.trim().is_empty()
+            || p.model.trim().is_empty()
+            || p.account.as_str().trim().is_empty()
+        {
+            return Err(invalid(
+                "import requires account, model and complete history identity",
+            ));
+        }
+        let create = SessionCreateParams {
+            provider: p.provider,
+            account: Some(p.account),
+            home: Some(p.home),
+            strict_resume: true,
+            cwd: p.cwd,
+            model: Some(p.model),
+            effort: p.effort,
+            policy: p.policy,
+            labels: p.labels,
+            env: Default::default(),
+            input: None,
+        };
+        let mut info = self.new_session(create)?;
+        info.native_id = Some(p.native_id);
+        info.path = Some(canonical(&p.path, false)?);
+        info.expected_turn_count = Some(p.expected_turn_count);
+        info.expected_last_turn_id = Some(p.expected_last_turn_id);
+        self.create_strict(info).await
+    }
+
+    pub(super) async fn create_strict(&self, mut info: SessionInfo) -> Result<SessionCreateResult> {
+        let inner = &self.inner;
+        info.cwd = canonical(&info.cwd, true)?;
+        let (spec, check) = inner.strict_spec(&info, false)?;
+        info.home = Some(check.home.clone());
+        let mut lock = None;
+        if let Some(id) = &info.native_id {
+            if inner.store().native_owned(id)? {
+                return Err(CoreError::InvalidState("Codex thread already owned".into()));
+            }
+            lock = Some(claim(&check.home, id)?);
+        }
+        inner.make_room(&info.id).await;
+        let verified = inner
+            .driver(&info.provider)?
+            .open_strict(spec, check)
+            .await?;
+        let opened = verified.opened;
+        let prepare = || -> Result<File> {
+            if info
+                .native_id
+                .as_ref()
+                .is_some_and(|id| id != &verified.native_id)
+                || info.path.as_ref().is_some_and(|p| p != &verified.path)
+            {
+                return Err(CoreError::InvalidState(
+                    "Codex returned a different binding".into(),
+                ));
+            }
+            match lock {
+                Some(lock) => Ok(lock),
+                None => claim(info.home.as_deref().unwrap(), &verified.native_id),
+            }
+        };
+        let lock = match prepare() {
+            Ok(l) => l,
+            Err(e) => {
+                opened.live.close().await?;
+                return Err(e);
+            }
+        };
+        info.native_id = Some(verified.native_id);
+        info.path = Some(verified.path);
+        // Publish the runtime and durable binding together. Readers of a newly
+        // inserted row cannot race an uninitialized live slot.
+        let sess = Arc::new(Sess::new(info.id.clone()));
+        let mut slot = sess.live.lock().await;
+        sess.rt().owner = Some(lock);
+        let inserted = {
+            let mut sessions = inner.sessions_map();
+            inner.store().insert_session(&info).map(|_| {
+                sessions.insert(info.id.clone(), sess.clone());
+            })
+        };
+        if let Err(e) = inserted {
+            opened.live.close().await?;
+            return Err(e.into());
+        }
+        info.live = true;
+        inner.emit(
+            &info.id,
+            None,
+            EventBody::SessionCreated { info: info.clone() },
+        );
+        inner.install(&sess, &mut slot, opened);
+        drop(slot);
+        Ok(SessionCreateResult {
+            session: inner.info(&info.id)?,
+            turn: None,
+        })
+    }
+}
+
+impl Inner {
+    fn strict_spec(&self, info: &SessionInfo, reopen: bool) -> Result<(SessionSpec, StrictCheck)> {
+        if info.provider.as_str() != "codex"
+            || !info.env.is_empty()
+            || info.model.as_ref().is_some_and(|s| s.trim().is_empty())
+            || info.effort.as_ref().is_some_and(|s| s.trim().is_empty())
+        {
+            return Err(invalid(
+                "strict sessions require Codex, nonempty settings and no env overrides",
+            ));
+        }
+        let mut spec = self.spec(info)?;
+        let configured = spec
+            .account
+            .dir
+            .clone()
+            .or_else(|| spec.env.get("CODEX_HOME").cloned())
+            .or_else(|| spec.env.get("HOME").map(|h| format!("{h}/.codex")))
+            .ok_or_else(|| invalid("missing Codex home"))?;
+        let home = canonical(&configured, true)?;
+        if let Some(expected) = &info.home
+            && canonical(expected, true)? != home
+        {
+            return Err(invalid("Codex home does not match account"));
+        }
+        if reopen
+            && (info.native_id.is_none()
+                || info.path.is_none()
+                || info.home.as_ref() != Some(&home)
+                || canonical(&info.cwd, true)? != info.cwd
+                || info.expected_turn_count.is_some() != info.expected_last_turn_id.is_some())
+        {
+            return Err(invalid("strict session binding is missing or stale"));
+        }
+        spec.env.insert("CODEX_HOME".into(), home.clone());
+        Ok((
+            spec,
+            StrictCheck {
+                home,
+                path: info.path.clone(),
+                history: info
+                    .expected_turn_count
+                    .zip(info.expected_last_turn_id.clone()),
+                reopen,
+            },
+        ))
+    }
+
+    // A registered account directory can change while a private server stays
+    // alive. Check the binding for queued turns and steering as well as opens.
+    pub(super) fn verify_live_binding(&self, info: &SessionInfo) -> Result<()> {
+        self.strict_spec(info, true)?;
+        if info.expected_turn_count.is_some() {
+            let path = info
+                .path
+                .as_deref()
+                .ok_or_else(|| invalid("missing rollout"))?;
+            if canonical(path, false)? != path {
+                return Err(invalid("Codex rollout moved"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn reopen_strict(&self, sess: &Sess, info: &SessionInfo) -> Result<Opened> {
+        let (spec, check) = self.strict_spec(info, true)?;
+        self.ensure_claim(sess, info)?;
+        let verified = self
+            .driver(&info.provider)?
+            .open_strict(spec, check)
+            .await?;
+        if Some(&verified.native_id) != info.native_id.as_ref()
+            || Some(&verified.path) != info.path.as_ref()
+        {
+            verified.opened.live.close().await?;
+            return Err(CoreError::InvalidState(
+                "Codex returned a different binding".into(),
+            ));
+        }
+        Ok(verified.opened)
+    }
+
+    fn ensure_claim(&self, sess: &Sess, info: &SessionInfo) -> Result<()> {
+        let mut rt = sess.rt();
+        if rt.detach_failed {
+            return Err(CoreError::InvalidState(
+                "Codex detach was not confirmed".into(),
+            ));
+        }
+        if rt.owner.is_none() {
+            rt.owner = Some(claim(
+                info.home
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing Codex home"))?,
+                info.native_id
+                    .as_deref()
+                    .ok_or_else(|| invalid("missing Codex thread"))?,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn close_strict(&self, sess: &Arc<Sess>) -> Result<SessionInfo> {
+        let _gate = sess.lifecycle.lock().await;
+        let info = self.info(&sess.id)?;
+        if info.state == SessionState::Ended {
+            return Ok(info);
+        }
+        if !matches!(info.state, SessionState::Idle | SessionState::Done)
+            || sess.rt().current.is_some()
+        {
+            return Err(CoreError::InvalidState(
+                "finish the strict turn before closing".into(),
+            ));
+        }
+        self.ensure_claim(sess, &info)?;
+        self.detach(sess, None).await?;
+        self.ensure_claim(sess, &info)?;
+        self.transition(&sess.id, SessionState::Ended, None)?;
+        sess.rt().owner.take();
+        self.info(&sess.id)
+    }
+}

@@ -9,6 +9,7 @@
 
 pub mod mapper;
 mod server;
+mod strict;
 
 use async_trait::async_trait;
 use auriga_core::env::which;
@@ -289,6 +290,18 @@ impl Driver for CodexDriver {
         ))
     }
 
+    fn supports_strict_resume(&self) -> bool {
+        true
+    }
+
+    async fn open_strict(
+        &self,
+        spec: SessionSpec,
+        check: auriga_core::StrictCheck,
+    ) -> Result<auriga_core::StrictOpened, Failure> {
+        strict::open(self, spec, check).await
+    }
+
     async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure> {
         let server = self.server(&spec.account, spec.env.clone()).await?;
         let (route_tx, route_rx) = mpsc::unbounded_channel();
@@ -329,32 +342,44 @@ impl Driver for CodexDriver {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        let mut m = Mapper::new(&spec.cwd, spec.policy.allow_dirs.clone());
-        m.set_model(model.clone());
-        let mapper = Arc::new(Mutex::new(m));
-        let pending: Arc<Mutex<HashMap<String, (Value, Pending)>>> = Arc::default();
-        let (tx, rx) = mpsc::unbounded_channel();
-        let _ = tx.send(DriverEvent::Native {
-            native_id: thread.clone(),
-            model,
-        });
-        tokio::spawn(route(
-            route_rx,
-            tx,
-            server.clone(),
-            mapper.clone(),
-            pending.clone(),
-        ));
-        Ok(Opened {
-            live: Box::new(CodexLive {
-                server,
-                thread,
-                overrides: turn_overrides(&spec),
-                mapper,
-                pending,
-            }),
-            events: rx,
-        })
+        Ok(attach(&spec, server, thread, model, route_rx, false))
+    }
+}
+
+fn attach(
+    spec: &SessionSpec,
+    server: Arc<Server>,
+    thread: String,
+    model: Option<String>,
+    route_rx: mpsc::UnboundedReceiver<Incoming>,
+    exclusive: bool,
+) -> Opened {
+    let mut m = Mapper::new(&spec.cwd, spec.policy.allow_dirs.clone());
+    m.set_model(model.clone());
+    let mapper = Arc::new(Mutex::new(m));
+    let pending: Arc<Mutex<HashMap<String, (Value, Pending)>>> = Arc::default();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let _ = tx.send(DriverEvent::Native {
+        native_id: thread.clone(),
+        model,
+    });
+    tokio::spawn(route(
+        route_rx,
+        tx,
+        server.clone(),
+        mapper.clone(),
+        pending.clone(),
+    ));
+    Opened {
+        live: Box::new(CodexLive {
+            exclusive,
+            server,
+            thread,
+            overrides: turn_overrides(spec),
+            mapper,
+            pending,
+        }),
+        events: rx,
     }
 }
 
@@ -437,6 +462,7 @@ async fn route(
 }
 
 struct CodexLive {
+    exclusive: bool,
     server: Arc<Server>,
     thread: String,
     overrides: Value,
@@ -533,6 +559,18 @@ impl Live for CodexLive {
                 .request("thread/unsubscribe", json!({ "threadId": self.thread })),
         )
         .await;
+        if self.exclusive {
+            self.server.stop_exclusive().await?;
+            if !matches!(interrupted, Ok(Ok(())))
+                || !matches!(unsubscribed, Ok(Ok(Ok(ref r))) if r["status"] == "unsubscribed")
+            {
+                return Err(Failure::new(
+                    FailureClass::ProviderError,
+                    "Codex did not confirm thread detachment",
+                ));
+            }
+            return Ok(());
+        }
         if interrupted.is_err() || unsubscribed.is_err() {
             // The server does not answer: it is wedged for every session; stop it.
             self.server.kill();

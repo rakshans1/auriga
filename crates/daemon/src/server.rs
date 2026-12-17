@@ -166,7 +166,24 @@ impl Server {
                 ok(m.accounts(p.provider.as_ref())?)
             }
             "accounts.add" => ok(m.add_account(params(p)?)?),
-            "session.create" => ok(m.create_session(params(p)?).await?),
+            "session.import" => ok(m.import_session(params(p)?).await?),
+            "session.create" => {
+                // Never silently discard source identity and start an unrelated thread.
+                if [
+                    "native_id",
+                    "path",
+                    "expected_turn_count",
+                    "expected_last_turn_id",
+                ]
+                .iter()
+                .any(|key| p.get(key).is_some())
+                {
+                    return Err(RpcError::invalid_params(
+                        "use session.import for an existing thread",
+                    ));
+                }
+                ok(m.create_session(params(p)?).await?)
+            }
             "session.resume" => ok(m.resume_session(&params::<SessionRef>(p)?.session)?),
             "session.list" => ok(m.list_sessions(&params_or_default(p)?)?),
             "session.get" => ok(m.get_session(&params::<SessionRef>(p)?.session)?),
@@ -194,6 +211,11 @@ impl Server {
             }
             "stop_all" => ok(m.stop_all().await),
             "daemon.status" => ok(DaemonStatus {
+                capabilities: if m.supports_strict_codex() {
+                    vec!["codex.strict_resume.v1".into()]
+                } else {
+                    vec![]
+                },
                 version: env!("CARGO_PKG_VERSION").into(),
                 protocol: PROTOCOL_VERSION,
                 pid: std::process::id(),
