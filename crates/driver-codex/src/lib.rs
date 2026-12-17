@@ -9,6 +9,7 @@
 
 pub mod mapper;
 mod server;
+mod source_policy;
 mod strict;
 
 use async_trait::async_trait;
@@ -342,7 +343,7 @@ impl Driver for CodexDriver {
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        Ok(attach(&spec, server, thread, model, route_rx, false))
+        Ok(attach(&spec, server, thread, model, route_rx, None))
     }
 }
 
@@ -352,8 +353,12 @@ fn attach(
     thread: String,
     model: Option<String>,
     route_rx: mpsc::UnboundedReceiver<Incoming>,
-    exclusive: bool,
+    check: Option<&auriga_core::StrictCheck>,
 ) -> Opened {
+    let mut overrides = turn_overrides(spec);
+    if check.is_some_and(|c| c.source_policy.is_some()) {
+        strict::read_only_params(&mut overrides, true);
+    }
     let mut m = Mapper::new(&spec.cwd, spec.policy.allow_dirs.clone());
     m.set_model(model.clone());
     let mapper = Arc::new(Mutex::new(m));
@@ -372,10 +377,10 @@ fn attach(
     ));
     Opened {
         live: Box::new(CodexLive {
-            exclusive,
+            exclusive: check.is_some(),
             server,
             thread,
-            overrides: turn_overrides(spec),
+            overrides,
             mapper,
             pending,
         }),

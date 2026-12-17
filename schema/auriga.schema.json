@@ -141,6 +141,13 @@
       ],
       "type": "string"
     },
+    "CodexSourcePolicy": {
+      "description": "Verified native permission profile for a strict Codex session.",
+      "enum": [
+        "read_only_on_request"
+      ],
+      "type": "string"
+    },
     "DaemonStatus": {
       "properties": {
         "capabilities": {
@@ -2274,6 +2281,9 @@
         "provider": {
           "$ref": "#/$defs/ProviderId"
         },
+        "source_policy": {
+          "$ref": "#/$defs/CodexSourcePolicy"
+        },
         "strict_resume": {
           "description": "Require verified Codex identity and never fall back to a fresh thread.",
           "type": "boolean"
@@ -2383,6 +2393,9 @@
         },
         "provider": {
           "$ref": "#/$defs/ProviderId"
+        },
+        "source_policy": {
+          "$ref": "#/$defs/CodexSourcePolicy"
         }
       },
       "required": [
@@ -2503,6 +2516,16 @@
         },
         "provider": {
           "$ref": "#/$defs/ProviderId"
+        },
+        "source_policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CodexSourcePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "state": {
           "$ref": "#/$defs/SessionState"

@@ -379,6 +379,9 @@ pub struct AccountsAddParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionCreateParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "crate::CodexSourcePolicy")]
+    pub source_policy: Option<crate::CodexSourcePolicy>,
     /// Require verified Codex identity and never fall back to a fresh thread.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_resume: bool,
@@ -408,6 +411,9 @@ pub struct SessionCreateParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionImportParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "crate::CodexSourcePolicy")]
+    pub source_policy: Option<crate::CodexSourcePolicy>,
     /// Stable across retries. Also accepted as labels.migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]

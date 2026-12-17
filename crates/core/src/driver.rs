@@ -44,6 +44,7 @@ pub struct Opened {
 /// Independently supplied identity constraints for a strict open.
 #[derive(Debug, Clone)]
 pub struct StrictCheck {
+    pub source_policy: Option<CodexSourcePolicy>,
     pub home: String,
     pub path: Option<String>,
     /// Exact source history on import, required prefix on subsequent opens.

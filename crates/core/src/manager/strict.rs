@@ -72,6 +72,7 @@ impl SessionManager {
             ));
         }
         let create = SessionCreateParams {
+            source_policy: p.source_policy,
             provider: p.provider,
             account: Some(p.account),
             home: Some(p.home),
@@ -190,6 +191,16 @@ impl Inner {
                 "strict sessions require Codex, nonempty settings and no env overrides",
             ));
         }
+        if info.source_policy.is_some()
+            && (info.policy.mode != PolicyMode::Ask
+                || info.policy.network
+                || !info.policy.allow_dirs.is_empty()
+                || info.policy.allow_api_keys)
+        {
+            return Err(invalid(
+                "read-only adoption requires ask, network disabled, no additional directories or API keys",
+            ));
+        }
         let mut spec = self.spec(info)?;
         let configured = spec
             .account
@@ -217,6 +228,7 @@ impl Inner {
         Ok((
             spec,
             StrictCheck {
+                source_policy: info.source_policy,
                 home,
                 path: info.path.clone(),
                 history: info

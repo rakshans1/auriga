@@ -32,7 +32,7 @@ per line. This example is formatted for readability.
 }
 ```
 
-The optional fields are `migration_id`, `effort`, `labels` and `policy`. Import rejects `input` and
+The optional fields are `source_policy`, `migration_id`, `effort`, `labels` and `policy`. Import rejects `input` and
 environment overrides. Account identity here means the registered Auriga
 account and its canonical Codex configuration directory. For `default`, strict
 opens use the daemon's `CODEX_HOME` or `$HOME/.codex`. A named account uses its
@@ -50,6 +50,35 @@ Success returns `result.session` with `strict_resume: true`, the verified
 binding, `live: true`, state `idle` and zero Auriga turns. No prompt is sent.
 History remains in the referenced Codex rollout. Send new input once with
 `turn.start`.
+
+## Preserve read-only permissions
+
+Require `codex.read_only_adoption.v1` before importing a read-only thread or
+creating a fresh strict session with these additional parameters.
+
+```json
+{
+  "source_policy": "read_only_on_request",
+  "policy": {"mode": "ask", "network": false}
+}
+```
+
+Check both fields on the returned session. Omitting `source_policy` retains
+the ordinary Codex Ask mapping, which allows workspace writes. Additional
+directories and API keys are incompatible with this read-only profile.
+
+Codex omits permissions from `thread/read`. Before resuming a thread with
+history, Auriga checks the rollout header and latest completed turn's
+`turn_context` against the verified thread, turn and working directory.
+The saved context must specify read-only and on-request. The source format
+defaults omitted network access to false and an omitted reviewer to the user.
+Unverifiable records, including individual lines over 64 MiB, block resume.
+
+Every start and resume must explicitly confirm a read-only sandbox, disabled
+sandbox network access, on-request approvals and user review before Auriga
+accepts the session. Auriga persists the profile and sends it with every turn.
+Codex does not echo effective permissions on turn start. User approval can
+still authorize an escalation. Keep other writers fenced on any failed check.
 
 ## Recovering an uncertain import
 

@@ -246,3 +246,37 @@ async fn keyed_validation_failure_is_durable_and_cannot_be_rebound() {
     unpublished(&restarted, ImportStatus::Failed);
     c.check_wire(0);
 }
+
+#[tokio::test]
+async fn idle_subscriber_does_not_pin_a_stopped_managers_thread() {
+    let c = Case::new();
+    let m = c.manager().await;
+    let id = m
+        .import_session(c.request.clone())
+        .await
+        .unwrap()
+        .session
+        .id;
+    let (_, mut rx) = m
+        .subscribe(
+            EventFilter {
+                sessions: vec![id.clone()],
+                types: vec![],
+            },
+            None,
+        )
+        .unwrap();
+    m.shutdown().await;
+    drop(m);
+    timeout(Duration::from_secs(5), async {
+        while rx.recv().await.is_some() {}
+    })
+    .await
+    .expect("subscriber retained the old manager");
+    let restarted = c.manager().await;
+    assert_eq!(
+        restarted.close_session(&id).await.unwrap().state,
+        SessionState::Ended
+    );
+    c.check_wire(1);
+}

@@ -166,6 +166,11 @@ impl Server {
                 ok(m.accounts(p.provider.as_ref())?)
             }
             "accounts.add" => ok(m.add_account(params(p)?)?),
+            "session.create" | "session.import"
+                if p.get("source_policy").is_some_and(Value::is_null) =>
+            {
+                Err(RpcError::invalid_params("source_policy cannot be null"))
+            }
             "session.import.status" => ok(m.import_status(&params::<ImportRef>(p)?.migration_id)?),
             "session.import.cancel" => ok(m.cancel_import(&params::<ImportRef>(p)?.migration_id)?),
             "session.import" if p.get("migration_id").is_some_and(Value::is_null) => {
@@ -221,6 +226,7 @@ impl Server {
                     vec![
                         "codex.strict_resume.v1".into(),
                         "codex.import_barrier.v1".into(),
+                        "codex.read_only_adoption.v1".into(),
                     ]
                 } else {
                     vec![]

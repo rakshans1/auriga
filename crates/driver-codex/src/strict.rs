@@ -205,6 +205,43 @@ async fn history(
     history.verify(check)
 }
 
+// Apply the same profile to the initial handshake and every subsequent
+// turn. The ordinary Ask mapping would grant workspace writes.
+pub(super) fn read_only_params(p: &mut Value, turn: bool) {
+    p["approvalPolicy"] = json!("on-request");
+    p["approvalsReviewer"] = json!("user");
+    if turn {
+        p["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+    } else {
+        p["sandbox"] = json!("read-only");
+    }
+}
+
+fn verify_effective(result: &Value) -> Result<(), Failure> {
+    let sandbox = &result["sandbox"];
+    // Some versions explicitly report the default read scope. Do not
+    // accept unrecognized permission descriptors or infer a missing flag.
+    if result["approvalPolicy"] != "on-request"
+        || result["approvalsReviewer"] != "user"
+        || !(sandbox == &json!({"type":"readOnly","networkAccess":false})
+            || sandbox
+                == &json!({"type":"readOnly","access":{"type":"fullAccess"},"networkAccess":false}))
+        || [
+            "permissionProfile",
+            "activePermissionProfile",
+            "permissions",
+            "sandboxPolicy",
+        ]
+        .iter()
+        .any(|k| !result[k].is_null())
+    {
+        return Err(lost(
+            "Codex did not confirm read-only, offline, user-reviewed on-request permissions",
+        ));
+    }
+    Ok(())
+}
+
 async fn handshake(
     server: &Arc<Server>,
     spec: &SessionSpec,
@@ -227,6 +264,16 @@ async fn handshake(
         return Err(lost("Codex server opened the wrong account home"));
     }
     let mut params = thread_params(spec);
+    if check.source_policy.is_some() {
+        if spec.policy.mode != auriga_protocol::PolicyMode::Ask
+            || spec.policy.network
+            || !spec.policy.allow_dirs.is_empty()
+            || spec.policy.allow_api_keys
+        {
+            return Err(lost("incompatible Codex read-only policy"));
+        }
+        read_only_params(&mut params, false);
+    }
     let (result, path) = if let Some(id) = &spec.resume {
         if check.path.is_none() || (!check.reopen && check.history.is_none()) {
             return Err(lost("missing source identity for Codex import"));
@@ -234,9 +281,16 @@ async fn handshake(
         let read = server
             .call("thread/read", json!({"threadId":id, "includeTurns":true}))
             .await?;
-        identity(spec, check, &read, false)?;
+        let source = identity(spec, check, &read, false)?;
         let before = history(server, &read, check).await?;
         drop(read);
+        // thread/read omits permissions. The latest persisted context is
+        // independent evidence from before any resume override was applied.
+        if check.source_policy.is_some()
+            && let Some(last) = before.last()
+        {
+            super::source_policy::verify_rollout(&source, id, last, &spec.cwd).await?;
+        }
         // Overrides would hide stale source settings. Resume only by native thread ID.
         params.as_object_mut().unwrap().remove("cwd");
         params.as_object_mut().unwrap().remove("model");
@@ -258,6 +312,9 @@ async fn handshake(
         let path = identity(spec, check, &result, true)?;
         (result, path)
     };
+    if check.source_policy.is_some() {
+        verify_effective(&result)?;
+    }
     let native_id = reported(&result["thread"]["id"])?.to_owned();
     let model = reported(&result["model"])?.to_owned();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -282,7 +339,7 @@ async fn handshake(
             native_id.clone(),
             Some(model),
             rx,
-            true,
+            Some(check),
         ),
         native_id,
         path: path
@@ -351,6 +408,7 @@ mod tests {
             env: Default::default(),
         };
         let check = StrictCheck {
+            source_policy: None,
             home: cwd.display().to_string(),
             path: None,
             history: None,

@@ -62,6 +62,7 @@ impl Harness {
         let created = self
             .mgr
             .create_session(SessionCreateParams {
+                source_policy: None,
                 strict_resume: false,
                 home: None,
                 provider: PROVIDER.into(),

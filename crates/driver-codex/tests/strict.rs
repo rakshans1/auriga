@@ -57,6 +57,7 @@ impl Fixture {
             .into(),
         };
         let check = StrictCheck {
+            source_policy: None,
             home: home.display().to_string(),
             path: Some(path.display().to_string()),
             history: Some((2, LAST.into())),

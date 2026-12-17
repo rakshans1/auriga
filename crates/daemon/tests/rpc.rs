@@ -166,7 +166,11 @@ async fn strict_codex_capability_and_import_wire_are_explicit() {
     let status = server.call("daemon.status", json!(null)).await.unwrap();
     assert_eq!(
         status["capabilities"],
-        json!(["codex.strict_resume.v1", "codex.import_barrier.v1"])
+        json!([
+            "codex.strict_resume.v1",
+            "codex.import_barrier.v1",
+            "codex.read_only_adoption.v1"
+        ])
     );
     let identity = json!({"provider":"codex","cwd":dir.path(),"model":"example","account":"default",
         "home":dir.path(),"native_id":"00000000-0000-7000-8000-000000000001","path":dir.path(),

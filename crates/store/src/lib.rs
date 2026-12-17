@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     path TEXT,
     expected_turn_count INTEGER,
     expected_last_turn_id TEXT,
+    source_policy TEXT,
     state TEXT NOT NULL,
     limited TEXT,
     title TEXT,
@@ -167,6 +168,7 @@ impl Store {
             ("path", "TEXT"),
             ("expected_turn_count", "INTEGER"),
             ("expected_last_turn_id", "TEXT"),
+            ("source_policy", "TEXT"),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
@@ -226,19 +228,14 @@ impl Store {
     }
 
     pub fn insert_session(&self, s: &SessionInfo) -> Result<()> {
-        if s.strict_resume
-            && (s.provider.as_str() != "codex"
-                || s.native_id.as_deref().is_none_or(str::is_empty)
-                || s.home.as_deref().is_none_or(str::is_empty)
-                || s.path.as_deref().is_none_or(str::is_empty)
-                || s.expected_turn_count.is_some() != s.expected_last_turn_id.is_some())
-        {
-            return Err(StoreError::InvalidBinding);
-        }
+        validate_binding(s)?;
+        let source_policy = s.source_policy.as_ref().map(|policy| match policy {
+            CodexSourcePolicy::ReadOnlyOnRequest => "read_only_on_request",
+        });
         self.conn.execute(
             "INSERT INTO sessions (id, provider, account, native_id, cwd, model, effort, policy, labels, state, limited, title, created_at, updated_at, env,
-             strict_resume, home, path, expected_turn_count, expected_last_turn_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             strict_resume, home, path, expected_turn_count, expected_last_turn_id, source_policy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
             params![
                 s.id.as_str(),
                 s.provider.as_str(),
@@ -262,6 +259,7 @@ impl Store {
                 s.path,
                 s.expected_turn_count,
                 s.expected_last_turn_id,
+                source_policy,
             ],
         )?;
         Ok(())
@@ -669,11 +667,37 @@ impl Store {
     }
 }
 
+fn validate_binding(s: &SessionInfo) -> Result<()> {
+    if s.strict_resume
+        && (s.provider.as_str() != "codex"
+            || s.native_id.as_deref().is_none_or(str::is_empty)
+            || s.home.as_deref().is_none_or(str::is_empty)
+            || s.path.as_deref().is_none_or(str::is_empty)
+            || s.expected_turn_count.is_some() != s.expected_last_turn_id.is_some())
+    {
+        return Err(StoreError::InvalidBinding);
+    }
+    if s.source_policy.is_some()
+        && (!s.strict_resume
+            || s.policy.mode != PolicyMode::Ask
+            || s.policy.network
+            || !s.policy.allow_dirs.is_empty()
+            || s.policy.allow_api_keys
+            || s.expected_turn_count == Some(0)
+            || s.expected_last_turn_id
+                .as_deref()
+                .is_some_and(str::is_empty))
+    {
+        return Err(StoreError::InvalidBinding);
+    }
+    Ok(())
+}
+
 const SESSION_SELECT: &str = "SELECT s.id, s.provider, s.account, s.native_id, s.cwd, s.model, s.effort, s.policy, s.labels, s.state, s.limited, s.title, s.created_at, s.updated_at,
     (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
     (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id AND r.state = 'pending'),
     (SELECT COALESCE(MAX(cursor), 0) FROM events e WHERE e.session_id = s.id),
-    s.env, s.strict_resume, s.home, s.path, s.expected_turn_count, s.expected_last_turn_id
+    s.env, s.strict_resume, s.home, s.path, s.expected_turn_count, s.expected_last_turn_id, s.source_policy
     FROM sessions s";
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInfo>> {
@@ -683,7 +707,7 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
     let limited: Option<String> = r.get(10)?;
     let env: Option<String> = r.get(17)?;
     let build = || -> Result<SessionInfo> {
-        Ok(SessionInfo {
+        let info = SessionInfo {
             id: SessionId(r.get(0)?),
             provider: ProviderId(r.get(1)?),
             account: AccountId(r.get(2)?),
@@ -693,6 +717,11 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
             path: r.get(20)?,
             expected_turn_count: r.get(21)?,
             expected_last_turn_id: r.get(22)?,
+            source_policy: match r.get::<_, Option<String>>(23)?.as_deref() {
+                None => None,
+                Some("read_only_on_request") => Some(CodexSourcePolicy::ReadOnlyOnRequest),
+                Some(_) => return Err(StoreError::InvalidBinding),
+            },
             cwd: r.get(4)?,
             model: r.get(5)?,
             effort: r.get(6)?,
@@ -712,7 +741,11 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
             pending_requests: r.get::<_, i64>(15)? as u32,
             live: false,
             last_cursor: r.get::<_, i64>(16)? as u64,
-        })
+        };
+        if info.source_policy.is_some() {
+            validate_binding(&info)?;
+        }
+        Ok(info)
     };
     Ok(build())
 }
@@ -775,6 +808,7 @@ mod tests {
             path: None,
             expected_turn_count: None,
             expected_last_turn_id: None,
+            source_policy: None,
             cwd: "/tmp".into(),
             model: None,
             effort: None,
@@ -950,9 +984,21 @@ mod tests {
         let st = Store::open(&path).unwrap();
         let old = st.get_session(&"old".into()).unwrap().unwrap();
         assert!(!old.strict_resume && old.home.is_none() && old.env.is_empty());
+        assert!(old.source_policy.is_none());
         assert!(st.native_owned("existing").unwrap());
-        let strict = adopted("new");
+        let mut strict = adopted("new");
+        strict.source_policy = Some(CodexSourcePolicy::ReadOnlyOnRequest);
+        strict.policy.network = false;
         st.insert_session(&strict).unwrap();
+        let saved: String = st
+            .conn
+            .query_row(
+                "SELECT source_policy FROM sessions WHERE id = 'new'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, "read_only_on_request");
         drop(st);
         let reopened = Store::open(&path).unwrap();
         assert_eq!(reopened.get_session(&strict.id).unwrap().unwrap(), strict);
@@ -960,6 +1006,81 @@ mod tests {
         assert!(reopened.clear_native(&strict.id).is_err());
         assert!(reopened.set_native(&strict.id, "other", None).is_err());
         assert_eq!(reopened.get_session(&strict.id).unwrap().unwrap(), strict);
+    }
+
+    #[test]
+    fn source_policy_requires_strict_read_only_settings_for_fresh_and_imported_threads() {
+        let st = Store::open_in_memory().unwrap();
+        let mut info = adopted("strict");
+        info.source_policy = Some(CodexSourcePolicy::ReadOnlyOnRequest);
+        let mut invalid = info.clone();
+        invalid.policy.network = false;
+        invalid.strict_resume = false;
+        assert!(matches!(
+            st.insert_session(&invalid),
+            Err(StoreError::InvalidBinding)
+        ));
+        assert!(matches!(
+            st.insert_session(&info),
+            Err(StoreError::InvalidBinding)
+        ));
+        info.policy.network = false;
+        for policy in [
+            Policy {
+                mode: PolicyMode::Auto,
+                ..info.policy.clone()
+            },
+            Policy {
+                allow_api_keys: true,
+                ..info.policy.clone()
+            },
+            Policy {
+                allow_dirs: vec!["/example".into()],
+                ..info.policy.clone()
+            },
+        ] {
+            let invalid = SessionInfo {
+                policy,
+                ..info.clone()
+            };
+            assert!(matches!(
+                st.insert_session(&invalid),
+                Err(StoreError::InvalidBinding)
+            ));
+        }
+        info.expected_turn_count = None;
+        info.expected_last_turn_id = None;
+        st.insert_session(&info).unwrap();
+        assert_eq!(st.get_session(&info.id).unwrap().unwrap(), info);
+    }
+
+    #[test]
+    fn corrupt_source_policy_fails_closed() {
+        let st = Store::open_in_memory().unwrap();
+        let mut original = adopted("original");
+        original.policy.network = false;
+        st.insert_session(&original).unwrap();
+        assert_eq!(
+            st.get_session(&original.id).unwrap(),
+            Some(original.clone())
+        );
+        st.conn
+            .execute("UPDATE sessions SET source_policy = 'unknown'", [])
+            .unwrap();
+        assert!(matches!(
+            st.get_session(&original.id),
+            Err(StoreError::InvalidBinding)
+        ));
+        st.conn
+            .execute(
+                "UPDATE sessions SET source_policy = 'read_only_on_request', policy = '{}'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            st.get_session(&original.id),
+            Err(StoreError::InvalidBinding)
+        ));
     }
 
     #[test]

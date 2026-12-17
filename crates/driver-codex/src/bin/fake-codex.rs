@@ -14,6 +14,8 @@
 //! `FAKE_CODEX_THREAD=<file>` opts into one persisted synthetic thread per fixture. Seed the
 //! file with a thread/resume result, or leave it absent for thread/start. Use an isolated
 //! HOME and CODEX_HOME. An optional `resume` object overrides the result after thread/read.
+//! `FAKE_CODEX_READ_ONLY=1` reports read-only permissions on a fresh persisted thread
+//! and appends matching turn contexts to the synthetic rollout.
 //! `FAKE_CODEX_FAIL_UNSUBSCRIBE=1` simulates a failed detach.
 //! `FAKE_CODEX_GATE=<unix socket>` pauses resume and unsubscribe until the test
 //! acknowledges the method name with a byte.
@@ -58,6 +60,44 @@ fn read_fixture(path: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
+// Only write to a matching synthetic session under the test's isolated Codex home.
+fn append_context(state: &Value, turn: &str) {
+    if std::env::var("FAKE_CODEX_READ_ONLY").as_deref() != Ok("1")
+        || state["sandbox"]["type"] != "readOnly"
+        || state["sandbox"]["networkAccess"] != false
+        || state["approvalPolicy"] != "on-request"
+        || state["approvalsReviewer"] != "user"
+    {
+        return;
+    }
+    let thread = &state["thread"];
+    let path = Path::new(thread["path"].as_str().expect("synthetic rollout"));
+    assert!(path.starts_with(codex_home().join("sessions")));
+    assert_eq!(path.canonicalize().unwrap(), path);
+    assert_eq!(path.extension().unwrap(), "jsonl");
+    let mut output = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    let line = std::io::BufReader::new(&output)
+        .lines()
+        .next()
+        .unwrap()
+        .unwrap();
+    let meta: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(meta["type"], "session_meta");
+    assert_eq!(meta["payload"]["id"], thread["id"]);
+    assert_eq!(meta["payload"]["cwd"], thread["cwd"]);
+
+    let context = json!({"type":"turn_context","payload":{
+        "turn_id":turn,"cwd":thread["cwd"],"model":state["model"],"effort":state["reasoningEffort"],
+        "approval_policy":"on-request","approvals_reviewer":"user",
+        "sandbox_policy":{"type":"read-only","network_access":false}
+    }});
+    writeln!(output, "{context}").unwrap();
+}
+
 struct Fake {
     fixture: Option<PathBuf>,
     shared: Mutex<Shared>,
@@ -94,13 +134,18 @@ impl Fake {
             let tid = self.id("");
             let dir = codex_home().join("sessions");
             let rollout = dir.join(format!("rollout-{tid}.jsonl"));
-            let result = json!({
+            let mut result = json!({
                 "thread": { "id": tid, "cwd": p["cwd"], "path": rollout,
                     "status": {"type":"idle"}, "turns": [] },
                 "model": p["model"].as_str().unwrap_or("fake-model"),
                 "reasoningEffort": p["config"]["model_reasoning_effort"].as_str().unwrap_or("high"),
                 "cwd": p["cwd"]
             });
+            if std::env::var("FAKE_CODEX_READ_ONLY").as_deref() == Ok("1") {
+                result["sandbox"] = json!({"type":"readOnly","networkAccess":false});
+                result["approvalPolicy"] = json!("on-request");
+                result["approvalsReviewer"] = json!("user");
+            }
             let mut state = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
             let mut file = std::fs::File::create_new(rollout).map_err(|e| e.to_string())?;
@@ -220,6 +265,7 @@ impl Fake {
                         {"type":"agentMessage","text":t.reply}
                     ]
                 }));
+                append_context(&state, turn);
                 std::fs::write(path, state.to_string()).expect("write synthetic thread");
             }
             t.tokens += 100;

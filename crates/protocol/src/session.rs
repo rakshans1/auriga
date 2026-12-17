@@ -160,9 +160,18 @@ impl Input {
     }
 }
 
+/// Verified native permission profile for a strict Codex session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexSourcePolicy {
+    ReadOnlyOnRequest,
+}
+
 /// A session as `session.get` / `session.list` report it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_policy: Option<crate::CodexSourcePolicy>,
     /// Require verified Codex identity and never fall back to a fresh thread.
     #[serde(default, skip_serializing_if = "is_false")]
     pub strict_resume: bool,

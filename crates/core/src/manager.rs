@@ -262,6 +262,7 @@ impl SessionManager {
         }
         let now = clock::now();
         Ok(SessionInfo {
+            source_policy: p.source_policy,
             strict_resume: p.strict_resume,
             home: p.home,
             path: None,
@@ -291,6 +292,11 @@ impl SessionManager {
 
     pub async fn create_session(&self, mut p: SessionCreateParams) -> Result<SessionCreateResult> {
         let inner = &self.inner;
+        if p.source_policy.is_some() && !p.strict_resume {
+            return Err(CoreError::InvalidParams(
+                "source_policy requires strict_resume".into(),
+            ));
+        }
         if !p.strict_resume && p.home.is_some() {
             return Err(CoreError::InvalidParams(
                 "home requires strict_resume".into(),
@@ -1425,7 +1431,9 @@ impl Inner {
         let mut live = self.tx.subscribe();
         let hi = self.store().max_cursor()?;
         let (tx, rx) = mpsc::channel(1024);
-        let inner = self.clone();
+        // An idle listener must not retain the manager, its own broadcast
+        // sender and every strict thread lock after shutdown.
+        let inner = Arc::downgrade(self);
         let wanted = move |e: &Event| {
             (filter.sessions.is_empty() || filter.sessions.contains(&e.session))
                 && (filter.types.is_empty() || filter.types.iter().any(|t| t == e.body.type_name()))
@@ -1433,6 +1441,7 @@ impl Inner {
         tokio::spawn(async move {
             let mut last = match after {
                 Some(after) => {
+                    let Some(inner) = inner.upgrade() else { return };
                     if !inner.replay(after, hi, &wanted, &tx).await {
                         return;
                     }
@@ -1441,7 +1450,11 @@ impl Inner {
                 None => hi,
             };
             loop {
-                match live.recv().await {
+                let event = tokio::select! {
+                    _ = tx.closed() => return,
+                    event = live.recv() => event,
+                };
+                match event {
                     Ok(e) => {
                         if e.cursor <= last {
                             continue;
@@ -1452,6 +1465,7 @@ impl Inner {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let Some(inner) = inner.upgrade() else { return };
                         let now = inner.store().max_cursor().unwrap_or(last);
                         if !inner.replay(last, now, &wanted, &tx).await {
                             return;

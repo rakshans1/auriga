@@ -149,6 +149,7 @@ dependencies = [
  "async-trait",
  "auriga-core",
  "auriga-protocol",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
