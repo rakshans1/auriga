@@ -500,6 +500,13 @@ impl CodexLive {
         let Some(turn) = self.current_turn() else {
             return Ok(());
         };
+        if let Some(binding) = &self.binding {
+            binding
+                .observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .verify_active(&turn)?;
+        }
         match self
             .server
             .request(
@@ -532,12 +539,14 @@ impl Live for CodexLive {
     async fn history_checkpoint(
         &mut self,
         previous: &HistoryCommitment,
+        status: TurnStatus,
     ) -> Result<HistoryCommitment, Failure> {
         let binding = self
             .binding
             .as_ref()
             .ok_or_else(|| strict::lost("not a strict Codex thread"))?;
         let turn = std::mem::take(&mut *binding.observed.lock().unwrap_or_else(|e| e.into_inner()));
+        turn.verify_terminal(status)?;
         binding.verify(&self.server, previous, Some(turn)).await
     }
 
@@ -554,13 +563,18 @@ impl Live for CodexLive {
         }
         let r = self.server.call("turn/start", params).await?;
         if let Some(binding) = &self.binding {
-            binding
-                .observed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .started(strict::reported(&r["turn"]["id"])?);
-        }
-        if let Some(id) = r.pointer("/turn/id").and_then(Value::as_str) {
+            let id = strict::reported(&r["turn"]["id"])?;
+            // Keep the start reply from resurrecting an already-finished
+            // turn if its terminal notification arrived first.
+            let mut observed = binding.observed.lock().unwrap_or_else(|e| e.into_inner());
+            observed.started(id);
+            if observed.verify_active(id).is_ok() {
+                self.mapper
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .turn_started(id);
+            }
+        } else if let Some(id) = r.pointer("/turn/id").and_then(Value::as_str) {
             self.mapper
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -573,7 +587,14 @@ impl Live for CodexLive {
         let turn = self
             .current_turn()
             .ok_or_else(|| Failure::new(FailureClass::ProviderError, "no running codex turn"))?;
-        self.server
+        if let Some(binding) = &self.binding {
+            binding
+                .observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .steering(&turn)?;
+        }
+        let reply = self.server
             .call(
                 "turn/steer",
                 json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(&input.text) }),
@@ -584,7 +605,7 @@ impl Live for CodexLive {
                 .observed
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .input(&input.text);
+                .steered(&turn, &reply, &input.text)?;
         }
         Ok(())
     }

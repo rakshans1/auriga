@@ -291,24 +291,34 @@ impl Store {
             !next.pending
                 && expected.turn_count.checked_add(1) == Some(next.turn_count)
                 && next.rollout_bytes >= expected.rollout_bytes
+                && next
+                    .interrupted_turn_ids
+                    .strip_prefix(expected.interrupted_turn_ids.as_slice())
+                    .is_some_and(|added| added.len() <= 1)
         } else {
             next == &HistoryCommitment {
                 pending: true,
                 ..expected.clone()
             }
         };
-        if !valid || !valid_digests(next) {
+        if !valid || !valid_history(next) {
             return Err(StoreError::InvalidHistory);
         }
         self.import_write(|| {
+            // Only the last ID can be new. No interruption can refer to the
+            // imported prefix, whose turns must all have completed.
             let changed = self.conn.execute(
                 "UPDATE sessions SET history_commitment = ?3
                  WHERE id = ?1 AND strict_resume = 1 AND provider = 'codex'
-                   AND state <> 'ended' AND history_commitment = ?2",
+                   AND state <> 'ended' AND history_commitment = ?2
+                   AND COALESCE(expected_turn_count, 0) <= ?4
+                   AND (expected_last_turn_id IS NULL OR expected_last_turn_id IS NOT ?5)",
                 params![
                     id.as_str(),
                     serde_json::to_string(expected)?,
-                    serde_json::to_string(next)?
+                    serde_json::to_string(next)?,
+                    next.turn_count - next.interrupted_turn_ids.len() as u64,
+                    next.interrupted_turn_ids.last(),
                 ],
             )?;
             if changed != 1 {
@@ -720,18 +730,28 @@ impl Store {
     }
 }
 
-fn valid_digests(history: &HistoryCommitment) -> bool {
-    [&history.sha256, &history.rollout_sha256]
-        .into_iter()
-        .all(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+fn valid_history(history: &HistoryCommitment) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    history.interrupted_turn_ids.len() as u64 <= history.turn_count
+        && history.interrupted_turn_ids.iter().all(|id| {
+            !id.is_empty()
+                && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+                && seen.insert(id)
+        })
+        && [&history.sha256, &history.rollout_sha256]
+            .into_iter()
+            .all(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn validate_binding(s: &SessionInfo) -> Result<()> {
     if let Some(history) = &s.history_commitment
         && (!s.strict_resume
-            || !valid_digests(history)
-            || s.expected_turn_count
-                .is_some_and(|n| history.turn_count < n))
+            || !valid_history(history)
+            || history.turn_count - (history.interrupted_turn_ids.len() as u64)
+                < s.expected_turn_count.unwrap_or_default()
+            || s.expected_last_turn_id
+                .as_ref()
+                .is_some_and(|id| history.interrupted_turn_ids.contains(id)))
     {
         return Err(StoreError::InvalidHistory);
     }
@@ -811,6 +831,7 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
             updated_at: r.get(13)?,
             turns: r.get::<_, i64>(14)? as u32,
             pending_requests: r.get::<_, i64>(15)? as u32,
+            active_turn_id: None,
             live: false,
             last_cursor: r.get::<_, i64>(16)? as u64,
         };
@@ -895,6 +916,7 @@ mod tests {
             updated_at: "2026-12-05T00:00:00.000Z".into(),
             turns: 0,
             pending_requests: 0,
+            active_turn_id: None,
             live: false,
             last_cursor: 0,
         }
@@ -920,6 +942,7 @@ mod tests {
             rollout_bytes: 512,
             rollout_sha256: "b".repeat(64),
             pending: false,
+            interrupted_turn_ids: vec![],
         }
     }
 
@@ -932,6 +955,14 @@ mod tests {
         let mut info = adopted("strict");
         let id = &info.id;
         let first = checkpoint();
+        // Legacy rows have no interrupted ID list. Their serialized value
+        // must remain a valid CAS operand after the upgrade.
+        let wire = serde_json::to_string(&first).unwrap();
+        assert!(!wire.contains("interrupted_turn_ids"));
+        assert_eq!(
+            serde_json::from_str::<HistoryCommitment>(&wire).unwrap(),
+            first
+        );
         let pending = HistoryCommitment {
             pending: true,
             ..first.clone()
@@ -942,6 +973,7 @@ mod tests {
             rollout_bytes: 768,
             rollout_sha256: "d".repeat(64),
             pending: false,
+            interrupted_turn_ids: vec![],
         };
         info.history_commitment = Some(first.clone());
         assert!(a.begin_import("op", "request").unwrap());
@@ -986,6 +1018,66 @@ mod tests {
             ..next.clone()
         };
         assert!(st.update_history(id, &next, &pending).is_err());
+    }
+
+    #[test]
+    fn interrupted_history_is_append_only_and_excludes_the_imported_prefix() {
+        let st = Store::open_in_memory().unwrap();
+        let mut info = adopted("strict");
+        let mut history = checkpoint();
+        history.interrupted_turn_ids.push("turn-4".into());
+        info.history_commitment = Some(history.clone());
+        assert!(matches!(
+            st.insert_session(&info),
+            Err(StoreError::InvalidHistory)
+        ));
+
+        history.turn_count = 6;
+        history.interrupted_turn_ids.push("turn-5".into());
+        info.history_commitment = Some(history.clone());
+        st.insert_session(&info).unwrap();
+        let pending = HistoryCommitment {
+            pending: true,
+            ..history.clone()
+        };
+        st.update_history(&info.id, &history, &pending).unwrap();
+        for bad in [
+            vec!["turn-4"],
+            vec!["turn-5", "turn-4"],
+            vec!["turn-4", "turn-5", "turn-6", "turn-7"],
+            vec!["turn-4", "turn-5", "turn-3"],
+            vec!["turn-4", "turn-5", "turn-4"],
+            vec!["turn-4", "turn-5", ""],
+            vec!["turn-4", "turn-5", " turn-7"],
+            vec!["turn-4", "turn-5", "turn-7\n"],
+        ] {
+            let invalid = HistoryCommitment {
+                turn_count: 7,
+                interrupted_turn_ids: bad.into_iter().map(String::from).collect(),
+                ..history.clone()
+            };
+            assert!(matches!(
+                st.update_history(&info.id, &pending, &invalid),
+                Err(StoreError::InvalidHistory)
+            ));
+        }
+        history.turn_count = 7;
+        history.interrupted_turn_ids.push("turn-7".into());
+        st.update_history(&info.id, &pending, &history).unwrap();
+        let pending = HistoryCommitment {
+            pending: true,
+            ..history.clone()
+        };
+        st.update_history(&info.id, &history, &pending).unwrap();
+        history.turn_count = 8;
+        st.update_history(&info.id, &pending, &history).unwrap();
+        assert_eq!(
+            st.get_session(&info.id)
+                .unwrap()
+                .unwrap()
+                .history_commitment,
+            Some(history)
+        );
     }
 
     #[test]

@@ -42,7 +42,7 @@ detect a different subscription signed into the same directory.
 Auriga checks the existing rollout under that home's `sessions/`, canonical
 working directory, thread ID and complete source history before resuming by ID.
 Every source turn must be completed and include both user and assistant items.
-Auriga checks the ordered turn IDs again after resume and requires an idle
+Auriga checks ordered turn IDs and messages again after resume and requires an idle
 thread, the requested model and any requested effort. Missing metadata,
 unavailable history, stale identity and active threads fail closed.
 
@@ -121,6 +121,68 @@ PID reuse or an unverifiable process can delay recovery. Keep the fence on any
 uncertain result. Decisions cover only the specified ID in this store. They
 cannot account for other migrations, older daemons or standalone writers.
 
+## History and recovery
+
+Require `codex.history_commitment.v1` for continuity across opens. New strict
+sessions persist `session.history_commitment` together with the binding.
+Read the evidence through `session.get` or a committed `session.import.status`.
+These lookups report stored evidence. For a new proof send a separate request.
+
+```json
+{"jsonrpc":"2.0","id":4,"method":"session.verify","params":{"session":"ses_example"}}
+```
+
+The result has the same shape as `session.get`. This call requires idle or done,
+detaches any current idle writer, verifies the cold read and resume, and
+leaves the same thread attached without starting a turn. A fresh thread
+whose rollout has yet to materialize cannot provide cold proof. Verification
+leaves its original live writer alone. Legacy bindings without evidence
+can be inspected and closed, but cannot send or acquire a new baseline.
+
+| Field | Meaning |
+| --- | --- |
+| `turn_count` | Number of retained verified native turns, including the imported prefix and any verified interruptions. Auriga's `turns` also counts unsuccessful local attempts. |
+| `sha256` | Lowercase SHA-256 of the ordered native conversation. Each turn contributes one compact JSON array of ID, status and ordered message pairs followed by LF. Pairs contain `userMessage` and its content array, or `agentMessage` and its text. Item IDs and timestamps are excluded. |
+| `rollout_bytes`, `rollout_sha256` | Size and SHA-256 of the committed file prefix. Only matching thread settings records may trail it between turns. |
+| `interrupted_turn_ids` | Ordered native IDs for retained interrupted turns. Omitted when empty. |
+| `pending` | The writer may have sent input. The digests still describe the last verified prefix. |
+
+Every strict send rechecks provider history and the rollout and durably sets
+`pending` before contacting Codex. A matching terminal notification, exactly
+one new retained native turn, the observed inputs and answers, and matching
+rollout lifecycle records must agree before the checkpoint advances. Only
+then can a subsequent send proceed. Keep the binding fenced after a crash,
+an uncertain outcome, missing evidence or a mismatch. Never retry the prompt
+automatically. A successful close only proves writer release.
+
+This protects continuity from the first verified import or creation onward.
+It assumes a trusted local store and an independently fenced source. A
+coherent substitution before the initial observation or rollback of the
+store together with both native artifacts is outside this guarantee.
+
+## Steering and interruption
+
+Require `codex.verified_interrupt.v1`. Use the Auriga turn ID from
+`turn.start` or `session.get`'s `session.active_turn_id` for controls.
+
+```json
+{"jsonrpc":"2.0","id":5,"method":"turn.steer","params":{"session":"ses_example","expected_turn_id":"turn_example","input":{"text":"Check both variants."}}}
+{"jsonrpc":"2.0","id":6,"method":"turn.interrupt","params":{"session":"ses_example","expected_turn_id":"turn_example"}}
+```
+
+Strict steering requires a target and only reaches the active working writer.
+It never starts or queues a turn. While waiting for an approval, use the
+existing request on its original writer. Ordinary starts remain blocked while
+busy. An interrupt acknowledgment alone cannot clear `pending`. Wait for
+terminal status and read the commitment again. A retained interruption needs
+an exact native ID, interrupted status, matching `task_started` and
+`turn_aborted` with reason `interrupted`, and verified source policy when
+selected. Missing context or an inferred interruption remains fenced.
+Initial imports still require completed turns.
+
+On macOS run `python3 -I -B scripts/test-history-offline.py target/debug/aurigad`
+with Codex on PATH to exercise synthetic history under network denial.
+
 ## Lifetime and release
 
 SQLite excludes other active owners of the native ID in the same store. An
@@ -129,8 +191,8 @@ across stores while held, including during idle eviction. Other applications
 and standalone Codex processes can ignore this lock. The caller owns exclusion
 of those writers, including during daemon downtime.
 
-After idle eviction or daemon restart the next turn rechecks the binding and
-the original count and last ID as a history prefix. A failed reopen produces
+After idle eviction or daemon restart the next turn rechecks the binding,
+the original import anchor and the complete committed message history. A failed reopen produces
 a failed `turn.terminal` event and preserves the binding. Auriga never starts
 a replacement thread, builds a summary or retries the prompt in this mode.
 A successful `turn.start` response alone only confirms admission.

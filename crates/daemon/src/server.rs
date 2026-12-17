@@ -213,11 +213,25 @@ impl Server {
                 let p: TurnStartParams = params(p)?;
                 ok(m.start_turn(&p.session, p.input).await?)
             }
-            "turn.steer" => {
-                let p: TurnStartParams = params(p)?;
-                ok(m.steer(&p.session, p.input).await?)
+            "turn.steer" | "turn.interrupt"
+                if p.get("expected_turn_id").is_some_and(Value::is_null) =>
+            {
+                Err(RpcError::invalid_params("expected_turn_id cannot be null"))
             }
-            "turn.interrupt" => ok(m.interrupt(&params::<SessionRef>(p)?.session).await?),
+            "turn.steer" => {
+                let p: TurnSteerParams = params(p)?;
+                match p.expected_turn_id {
+                    Some(t) => ok(m.steer_turn(&p.session, p.input, &t).await?),
+                    None => ok(m.steer(&p.session, p.input).await?),
+                }
+            }
+            "turn.interrupt" => {
+                let p: TurnInterruptParams = params(p)?;
+                match p.expected_turn_id {
+                    Some(t) => ok(m.interrupt_turn(&p.session, &t).await?),
+                    None => ok(m.interrupt(&p.session).await?),
+                }
+            }
             "request.respond" => {
                 let p: RespondParams = params(p)?;
                 ok(m.respond(&p.request_id, p.decision, p.by).await?)
@@ -234,6 +248,7 @@ impl Server {
                         "codex.strict_resume.v1".into(),
                         "codex.import_barrier.v1".into(),
                         "codex.history_commitment.v1".into(),
+                        "codex.verified_interrupt.v1".into(),
                         "codex.read_only_adoption.v1".into(),
                     ]
                 } else {

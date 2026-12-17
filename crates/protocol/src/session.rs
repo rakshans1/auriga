@@ -176,11 +176,17 @@ pub struct HistoryCommitment {
     pub rollout_bytes: u64,
     pub rollout_sha256: String,
     pub pending: bool,
+    /// Ordered native IDs of verified interrupted turns included in turn_count.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_turn_ids: Vec<String>,
 }
 
 /// A session as `session.get` / `session.list` report it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionInfo {
+    /// Runtime-only Auriga turn ID. Required by strict steering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<crate::TurnId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_commitment: Option<HistoryCommitment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

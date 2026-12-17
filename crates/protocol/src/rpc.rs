@@ -252,13 +252,13 @@ pub const METHODS: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "turn.steer",
-        "TurnStartParams",
+        "TurnSteerParams",
         "TurnStartResult",
-        "Send input into the running turn (starts one if idle).",
+        "Steer a running turn. Strict sessions require expected_turn_id. Untargeted ordinary sessions can start when idle.",
     ),
     (
         "turn.interrupt",
-        "SessionRef",
+        "TurnInterruptParams",
         "InterruptResult",
         "Stop the running turn; pending requests are cancelled, queued turns dropped.",
     ),
@@ -505,6 +505,23 @@ pub struct SessionDetail {
 pub struct TurnStartParams {
     pub session: SessionId,
     pub input: Input,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnSteerParams {
+    pub session: SessionId,
+    pub input: Input,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "TurnId")]
+    pub expected_turn_id: Option<TurnId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnInterruptParams {
+    pub session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "TurnId")]
+    pub expected_turn_id: Option<TurnId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -262,6 +262,7 @@ impl SessionManager {
         }
         let now = clock::now();
         Ok(SessionInfo {
+            active_turn_id: None,
             history_commitment: None,
             source_policy: p.source_policy,
             strict_resume: p.strict_resume,
@@ -334,7 +335,7 @@ impl SessionManager {
     pub fn list_sessions(&self, p: &SessionListParams) -> Result<SessionListResult> {
         let mut sessions = self.inner.store().list_sessions(p)?;
         for s in &mut sessions {
-            s.live = self.inner.is_live(&s.id);
+            self.inner.fill_runtime(s);
         }
         Ok(SessionListResult { sessions })
     }
@@ -382,6 +383,70 @@ impl SessionManager {
 
     pub async fn steer(&self, id: &SessionId, input: Input) -> Result<TurnStartResult> {
         self.inner.clone().start_turn(id, input, true).await
+    }
+
+    /// Target an already running turn. Never falls through to a new send.
+    pub async fn steer_turn(
+        &self,
+        id: &SessionId,
+        input: Input,
+        expected: &TurnId,
+    ) -> Result<TurnStartResult> {
+        let inner = &self.inner;
+        let sess = inner.sess(id)?;
+        let _gate = sess.lifecycle.lock().await;
+        let mut live = sess.live.lock().await;
+        let info = inner.info(id)?;
+        if info.strict_resume {
+            inner.verify_live_binding(&info)?;
+            if info.state != SessionState::Working
+                || !info.history_commitment.is_some_and(|h| h.pending)
+            {
+                return Err(CoreError::InvalidState("no active strict writer".into()));
+            }
+        }
+        {
+            let rt = sess.rt();
+            if !rt.is_live
+                || rt.current.as_ref() != Some(expected)
+                || rt.interrupting
+                || !rt.pending.is_empty()
+                || (info.strict_resume && (rt.owner.is_none() || rt.detach_failed))
+            {
+                return Err(CoreError::InvalidState(
+                    "turn is no longer steerable".into(),
+                ));
+            }
+        }
+        let writer = live
+            .as_mut()
+            .ok_or_else(|| CoreError::InvalidState("writer unavailable".into()))?;
+        writer.steer(&input).await?;
+        inner.emit(
+            id,
+            Some(expected),
+            EventBody::SessionNotice {
+                level: NoticeLevel::Info,
+                code: "steered".into(),
+                message: input.text,
+            },
+        );
+        Ok(TurnStartResult {
+            turn: expected.clone(),
+            queued: false,
+        })
+    }
+
+    pub async fn interrupt_turn(
+        &self,
+        id: &SessionId,
+        expected: &TurnId,
+    ) -> Result<InterruptResult> {
+        let sess = self.inner.sess(id)?;
+        let _gate = sess.lifecycle.lock().await;
+        Ok(InterruptResult {
+            interrupted: self.inner.interrupt_checked(&sess, Some(expected)).await?,
+        })
     }
 
     pub async fn interrupt(&self, id: &SessionId) -> Result<InterruptResult> {
@@ -521,12 +586,16 @@ impl Inner {
             .store()
             .get_session(id)?
             .ok_or_else(|| CoreError::NotFound(format!("unknown session {id}")))?;
-        info.live = self.is_live(id);
+        self.fill_runtime(&mut info);
         Ok(info)
     }
 
-    fn is_live(&self, id: &SessionId) -> bool {
-        self.sessions_map().get(id).is_some_and(|s| s.rt().is_live)
+    fn fill_runtime(&self, info: &mut SessionInfo) {
+        if let Some(sess) = self.sessions_map().get(&info.id) {
+            let rt = sess.rt();
+            info.live = rt.is_live;
+            info.active_turn_id = rt.current.clone();
+        }
     }
 
     /// The runtime record for a stored session, created on first use.
@@ -644,8 +713,13 @@ impl Inner {
                 "session {id} is ended; call session.resume first"
             )));
         }
-        // Strict sessions never queue, steer into, or replay an uncertain send.
+        // Only the targeted API may steer a strict session.
         if info.strict_resume {
+            if steer {
+                return Err(CoreError::InvalidParams(
+                    "strict steer requires expected_turn_id".into(),
+                ));
+            }
             if sess.rt().current.is_some() {
                 return Err(CoreError::InvalidState("strict turn already active".into()));
             }
@@ -660,9 +734,6 @@ impl Inner {
             if let Some(turn) = current {
                 let mut live = sess.live.lock().await;
                 if let Some(l) = live.as_mut() {
-                    if info.strict_resume {
-                        self.verify_live_binding(&info)?;
-                    }
                     l.steer(&input).await.map_err(CoreError::Failure)?;
                     drop(live);
                     self.emit(
@@ -1137,15 +1208,17 @@ impl Inner {
                 usage,
             } => {
                 if let Some(turn) = turn {
-                    let (status, failure) = if interrupting && status != TurnStatus::Completed {
-                        (TurnStatus::Interrupted, None)
-                    } else {
-                        (status, failure)
-                    };
                     let strict = sess.rt().owner.is_some();
+                    let (status, failure) =
+                        if !strict && interrupting && status != TurnStatus::Completed {
+                            (TurnStatus::Interrupted, None)
+                        } else {
+                            (status, failure)
+                        };
                     if strict
-                        && status == TurnStatus::Completed
-                        && let Err(e) = self.complete_history(sess, generation, &turn).await
+                        && matches!(status, TurnStatus::Completed | TurnStatus::Interrupted)
+                        && failure.is_none()
+                        && let Err(e) = self.complete_history(sess, generation, &turn, status).await
                     {
                         self.finish_turn(
                             sess,
@@ -1419,8 +1492,23 @@ impl Inner {
     /// Stop the running turn: drop the queue, withdraw pending requests, ask the CLI to stop,
     /// and kill it if it does not within `interrupt_timeout`.
     async fn interrupt(self: &Arc<Self>, sess: &Arc<Sess>) -> Result<bool> {
+        self.interrupt_checked(sess, None).await
+    }
+
+    async fn interrupt_checked(
+        self: &Arc<Self>,
+        sess: &Arc<Sess>,
+        expected: Option<&TurnId>,
+    ) -> Result<bool> {
         let (turn, dropped, pending) = {
             let mut rt = sess.rt();
+            if let Some(expected) = expected
+                && (rt.current.as_ref() != Some(expected) || !rt.is_live || rt.interrupting)
+            {
+                return Err(CoreError::InvalidState(
+                    "turn is no longer interruptible".into(),
+                ));
+            }
             let Some(turn) = rt.current.clone() else {
                 return Ok(false);
             };
@@ -1463,11 +1551,17 @@ impl Inner {
             return Ok(true);
         }
         // The CLI acknowledged; its turn end follows. Kill it if it never comes.
-        let inner = self.clone();
-        let sess = sess.clone();
+        // A resolved interrupt must not retain an old manager and its advisory
+        // lock throughout the timeout after shutdown.
+        let inner = Arc::downgrade(self);
+        let sess = Arc::downgrade(sess);
         let wait = self.cfg.interrupt_timeout;
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
+            let (Some(inner), Some(sess)) = (inner.upgrade(), sess.upgrade()) else {
+                return;
+            };
+            let _gate = sess.lifecycle.lock().await;
             if sess.rt().current.as_ref() == Some(&turn) {
                 inner.stop_process(&sess, None).await;
                 inner.finish_turn(&sess, &turn, TurnStatus::Interrupted, None, None);

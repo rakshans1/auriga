@@ -1007,6 +1007,13 @@
     "HistoryCommitment": {
       "description": "Last verified native history. Pending means a send may have reached Codex\nand no subsequent send is safe until this writer confirms completion.",
       "properties": {
+        "interrupted_turn_ids": {
+          "description": "Ordered native IDs of verified interrupted turns included in turn_count.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "pending": {
           "type": "boolean"
         },
@@ -2449,6 +2456,17 @@
         "account": {
           "$ref": "#/$defs/AccountId"
         },
+        "active_turn_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Runtime-only Auriga turn ID. Required by strict steering."
+        },
         "created_at": {
           "description": "RFC 3339.",
           "type": "string"
@@ -2759,6 +2777,20 @@
       "description": "A turn within a session (`turn_…`).",
       "type": "string"
     },
+    "TurnInterruptParams": {
+      "properties": {
+        "expected_turn_id": {
+          "$ref": "#/$defs/TurnId"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
     "TurnStartParams": {
       "properties": {
         "input": {
@@ -2797,6 +2829,24 @@
         "failed"
       ],
       "type": "string"
+    },
+    "TurnSteerParams": {
+      "properties": {
+        "expected_turn_id": {
+          "$ref": "#/$defs/TurnId"
+        },
+        "input": {
+          "$ref": "#/$defs/Input"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session",
+        "input"
+      ],
+      "type": "object"
     },
     "UnsubscribeParams": {
       "properties": {
@@ -3019,15 +3069,15 @@
       "result": "TurnStartResult"
     },
     {
-      "doc": "Send input into the running turn (starts one if idle).",
+      "doc": "Steer a running turn. Strict sessions require expected_turn_id. Untargeted ordinary sessions can start when idle.",
       "method": "turn.steer",
-      "params": "TurnStartParams",
+      "params": "TurnSteerParams",
       "result": "TurnStartResult"
     },
     {
       "doc": "Stop the running turn; pending requests are cancelled, queued turns dropped.",
       "method": "turn.interrupt",
-      "params": "SessionRef",
+      "params": "TurnInterruptParams",
       "result": "InterruptResult"
     },
     {
@@ -3115,8 +3165,10 @@
     "StopAllResult",
     "SubscribeParams",
     "SubscribeResult",
+    "TurnInterruptParams",
     "TurnStartParams",
     "TurnStartResult",
+    "TurnSteerParams",
     "UnsubscribeParams",
     "UsageParams",
     "UsageResult"

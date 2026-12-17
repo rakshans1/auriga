@@ -5,7 +5,7 @@ use super::{
     strict::{lost, reported},
 };
 use auriga_core::StrictCheck;
-use auriga_protocol::{Failure, HistoryCommitment};
+use auriga_protocol::{Failure, HistoryCommitment, TurnStatus};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,6 +23,7 @@ pub(super) struct History {
     last_inputs: Vec<String>,
     last_answers: Vec<String>,
     ids: Vec<String>,
+    interrupted: Vec<String>,
     seen: HashSet<String>,
 }
 
@@ -31,13 +32,24 @@ impl History {
         self.ids.last().map(String::as_str)
     }
 
+    pub(super) fn last_interrupted(&self) -> bool {
+        self.last()
+            .is_some_and(|id| self.interrupted.last().is_some_and(|last| last == id))
+    }
+
     pub(super) fn verify_append(
         &self,
         previous: &HistoryCommitment,
         turn: &Observed,
     ) -> Result<(), Failure> {
+        let mut expected = previous.interrupted_turn_ids.clone();
+        if turn.terminal == Some(TurnStatus::Interrupted) {
+            expected.push(turn.id.clone());
+        }
         if turn.invalid
-            || !turn.completed
+            || turn.terminal.is_none()
+            || turn.inputs.is_empty()
+            || self.interrupted != expected
             || self.last() != Some(turn.id.as_str())
             || previous.turn_count.checked_add(1) != Some(self.ids.len() as u64)
             || hex(&self.prefix) != previous.sha256
@@ -53,6 +65,7 @@ impl History {
 
     pub(super) fn verify_commitment(&self, expected: &HistoryCommitment) -> Result<(), Failure> {
         if expected.pending
+            || self.interrupted != expected.interrupted_turn_ids
             || self.ids.len() as u64 != expected.turn_count
             || hex(&self.digest) != expected.sha256
         {
@@ -67,6 +80,7 @@ impl History {
     ) -> HistoryCommitment {
         HistoryCommitment {
             turn_count: self.ids.len() as u64,
+            interrupted_turn_ids: self.interrupted.clone(),
             sha256: hex(&self.digest),
             rollout_bytes,
             rollout_sha256,
@@ -80,8 +94,9 @@ impl History {
             .ok_or_else(|| lost("missing Codex turns"))?
         {
             let id = reported(&turn["id"])?;
+            let status = reported(&turn["status"])?;
             if !self.seen.insert(id.to_owned())
-                || turn["status"] != "completed"
+                || !matches!(status, "completed" | "interrupted")
                 || turn.get("itemsView").is_some_and(|v| v != "full")
             {
                 return Err(lost("duplicate, incomplete or active Codex turn"));
@@ -117,13 +132,16 @@ impl History {
                     _ => {}
                 }
             }
-            if self.last_answers.is_empty() {
+            if status == "interrupted" {
+                self.interrupted.push(id.to_owned());
+            }
+            if messages.is_empty() || (status == "completed" && self.last_answers.is_empty()) {
                 return Err(lost("incomplete Codex conversation"));
             }
             // JSON framing distinguishes message boundaries, roles and order,
             // including multiple segments with arbitrary escaped newlines.
             self.prefix = self.digest.clone();
-            serde_json::to_writer(&mut self.digest, &(id, "completed", messages))
+            serde_json::to_writer(&mut self.digest, &(id, status, messages))
                 .map_err(|_| lost("cannot hash Codex messages"))?;
             self.digest.update(b"\n");
             self.ids.push(id.to_owned());
@@ -132,6 +150,11 @@ impl History {
     }
 
     fn verify(self, check: &StrictCheck) -> Result<History, Failure> {
+        // Only a locally witnessed terminal can authorize a retained interruption.
+        // On reopen verify_commitment or verify_append checks the exact ordered list.
+        if !check.reopen && !self.interrupted.is_empty() {
+            return Err(lost("cannot import interrupted Codex history"));
+        }
         if let Some((count, last)) = &check.history {
             let count = usize::try_from(*count).map_err(|_| lost("invalid Codex turn count"))?;
             if count == 0
@@ -279,10 +302,24 @@ pub(super) async fn rollout(
                 if row["type"] == "event_msg" {
                     match reported(&event["type"])? {
                         "task_started" if !started && event["turn_id"] == turn.id => started = true,
-                        "task_complete" if started && !completed && event["turn_id"] == turn.id => {
+                        "task_complete" | "turn_aborted"
+                            if started
+                                && !completed
+                                && event["turn_id"] == turn.id
+                                && matches!(
+                                    (event["type"].as_str(), turn.terminal),
+                                    (Some("task_complete"), Some(TurnStatus::Completed))
+                                        | (Some("turn_aborted"), Some(TurnStatus::Interrupted))
+                                ) =>
+                        {
+                            if turn.terminal == Some(TurnStatus::Interrupted)
+                                && event["reason"] != "interrupted"
+                            {
+                                return Err(invalid());
+                            }
                             completed = true
                         }
-                        "task_started" | "task_complete" => return Err(invalid()),
+                        "task_started" | "task_complete" | "turn_aborted" => return Err(invalid()),
                         "user_message" if started && !completed => {
                             inputs.push(reported(&event["message"])?.to_owned())
                         }
@@ -318,10 +355,58 @@ pub(super) struct Observed {
     id: String,
     inputs: Vec<String>,
     answers: Vec<String>,
-    completed: bool,
+    terminal: Option<TurnStatus>,
     invalid: bool,
+    awaiting_steer: bool,
 }
 impl Observed {
+    pub(super) fn verify_terminal(&self, status: TurnStatus) -> Result<(), Failure> {
+        if self.invalid || self.awaiting_steer || self.terminal != Some(status) {
+            return Err(lost("Codex terminal does not match the active turn"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_active(&self, id: &str) -> Result<(), Failure> {
+        if self.invalid
+            || self.awaiting_steer
+            || self.terminal.is_some()
+            || self.id.is_empty()
+            || self.id != id
+        {
+            return Err(lost("no matching active Codex turn"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn steering(&mut self, id: &str) -> Result<(), Failure> {
+        self.verify_active(id)?;
+        // A transport failure or dropped future leaves the outcome uncertain.
+        self.awaiting_steer = true;
+        Ok(())
+    }
+
+    pub(super) fn steered(
+        &mut self,
+        expected: &str,
+        reply: &Value,
+        text: &str,
+    ) -> Result<(), Failure> {
+        // The terminal can legitimately arrive before the steer response.
+        // A mismatched acknowledgement leaves the send uncertain.
+        if self.invalid
+            || !self.awaiting_steer
+            || self.id != expected
+            || reply["turnId"] != expected
+        {
+            self.invalid = true;
+            return Err(lost("Codex did not confirm steering the active turn"));
+        }
+        self.awaiting_steer = false;
+        self.input(text);
+        Ok(())
+    }
+
     pub(super) fn started(&mut self, id: &str) {
         if self.id.is_empty() {
             self.id = id.to_owned();
@@ -333,16 +418,27 @@ impl Observed {
     }
     pub(super) fn notification(&mut self, method: &str, p: &Value) {
         match method {
+            "turn/started" => {
+                self.started(p["turn"]["id"].as_str().unwrap_or_default());
+                self.invalid |= self.terminal.is_some();
+            }
             "item/completed" if p["item"]["type"] == "agentMessage" => {
                 self.started(p["turnId"].as_str().unwrap_or_default());
-                self.invalid |= self.completed;
+                self.invalid |= self.terminal.is_some();
                 self.answers
                     .push(p["item"]["text"].as_str().unwrap_or_default().to_owned());
             }
             "turn/completed" => {
                 self.started(p["turn"]["id"].as_str().unwrap_or_default());
-                self.invalid |= self.completed || p["turn"]["status"] != "completed";
-                self.completed = true;
+                self.invalid |= self.terminal.is_some();
+                self.terminal = match p["turn"]["status"].as_str() {
+                    Some("completed") => Some(TurnStatus::Completed),
+                    Some("interrupted") => Some(TurnStatus::Interrupted),
+                    _ => {
+                        self.invalid = true;
+                        None
+                    }
+                };
             }
             _ => {}
         }
@@ -352,6 +448,51 @@ impl Observed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_witnessed_interruptions_can_extend_a_checkpoint() {
+        let empty = History::default().commitment((0, hex(&Sha256::new())));
+        let mut observed = Observed::default();
+        observed.input("hello");
+        observed.started("turn");
+        observed.notification(
+            "turn/completed",
+            &json!({"turn":{"id":"turn","status":"interrupted"}}),
+        );
+        assert!(observed.verify_terminal(TurnStatus::Completed).is_err());
+        assert!(observed.verify_active("turn").is_err());
+        observed.verify_terminal(TurnStatus::Interrupted).unwrap();
+        let mut h = History::default();
+        h.extend(&json!([{"id":"turn","status":"interrupted","items":[
+            {"type":"userMessage","content":[{"type":"text","text":"hello"}]}
+        ]}]))
+        .unwrap();
+        h.verify_append(&empty, &observed).unwrap();
+        let mut checkpoint = h.commitment((1, String::new()));
+        assert_eq!(checkpoint.interrupted_turn_ids, ["turn"]);
+        h.verify_commitment(&checkpoint).unwrap();
+        checkpoint.interrupted_turn_ids.clear();
+        assert!(h.verify_commitment(&checkpoint).is_err());
+        observed.answers.push("unretained".into());
+        assert!(h.verify_append(&empty, &observed).is_err());
+    }
+
+    #[test]
+    fn steer_acknowledgements_must_match_the_verified_active_turn() {
+        for reply in [json!({}), json!({"turnId":"other"})] {
+            let mut turn = Observed::default();
+            turn.started("turn");
+            assert!(turn.verify_active("other").is_err());
+            turn.steering("turn").unwrap();
+            assert!(turn.steered("turn", &reply, "follow-up").is_err());
+            assert!(turn.inputs.is_empty());
+            turn.notification(
+                "turn/completed",
+                &json!({"turn":{"id":"turn","status":"completed"}}),
+            );
+            assert!(turn.verify_terminal(TurnStatus::Completed).is_err());
+        }
+    }
 
     #[test]
     fn digest_binds_roles_and_message_content_but_not_transient_item_ids() {

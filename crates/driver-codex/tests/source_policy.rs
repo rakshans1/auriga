@@ -538,3 +538,6 @@ async fn warm_writer_rechecks_provider_history_before_sending() {
     assert!(c.calls("turn/start").is_empty());
     m.shutdown().await;
 }
+
+#[path = "source_policy/controls.rs"]
+mod controls;

@@ -17,6 +17,8 @@
 //! `FAKE_CODEX_READ_ONLY=1` reports read-only permissions on a fresh persisted thread
 //! and appends matching turn contexts. Persisted turns include task markers and messages.
 //! `FAKE_CODEX_CORRUPT_REPLY=1` saves a different reply than it streamed.
+//! `FAKE_CODEX_ABORT=missing|wrong|crash` corrupts or prevents an interrupted turn's evidence.
+//! `FAKE_CODEX_STEER=wrong|error` returns a mismatched ID or an error after accepting input.
 //! `FAKE_CODEX_FAIL_UNSUBSCRIBE=1` simulates a failed detach.
 //! `FAKE_CODEX_GATE=<unix socket>` pauses resume and unsubscribe until the test
 //! acknowledges the method name with a byte.
@@ -38,7 +40,7 @@ struct ThreadState {
     interrupted: bool,
     steered: Vec<String>,
     tokens: u64,
-    input: String,
+    inputs: Vec<String>,
     reply: String,
 }
 
@@ -62,7 +64,7 @@ fn read_fixture(path: &Path) -> Option<Value> {
 }
 
 // Only write to a matching synthetic session under the test's isolated Codex home.
-fn append_rollout(state: &Value, turn: &str, input: &str, reply: &str) {
+fn append_rollout(state: &Value, turn: &str, inputs: &[String], reply: &str, status: &str) {
     let thread = &state["thread"];
     let path = Path::new(thread["path"].as_str().expect("synthetic rollout"));
     assert!(path.starts_with(codex_home().join("sessions")));
@@ -103,13 +105,33 @@ fn append_rollout(state: &Value, turn: &str, input: &str, reply: &str) {
         }});
         writeln!(output, "{context}").unwrap();
     }
-    for payload in [
-        json!({"type":"user_message","message":input}),
-        json!({"type":"agent_message","message":reply}),
-        json!({"type":"task_complete","turn_id":turn,"last_agent_message":reply}),
-    ] {
-        writeln!(output, "{}", event(payload)).unwrap();
+    for input in inputs {
+        writeln!(
+            output,
+            "{}",
+            event(json!({"type":"user_message","message":input}))
+        )
+        .unwrap();
     }
+    if !reply.is_empty() {
+        writeln!(
+            output,
+            "{}",
+            event(json!({"type":"agent_message","message":reply}))
+        )
+        .unwrap();
+    }
+    let terminal = if status == "interrupted" {
+        let id = match std::env::var("FAKE_CODEX_ABORT").as_deref() {
+            Ok("missing") => return,
+            Ok("wrong") => "another-turn",
+            _ => turn,
+        };
+        json!({"type":"turn_aborted","turn_id":id,"reason":"interrupted"})
+    } else {
+        json!({"type":"task_complete","turn_id":turn,"last_agent_message":reply})
+    };
+    writeln!(output, "{}", event(terminal)).unwrap();
 }
 
 struct Fake {
@@ -278,13 +300,16 @@ impl Fake {
                 } else {
                     &t.reply
                 };
+                let mut items: Vec<_> = t.inputs.iter().map(|text| {
+                    json!({"type":"userMessage","content":[{"type":"text","text":text}]})
+                }).collect();
+                if !reply.is_empty() {
+                    items.push(json!({"type":"agentMessage","text":reply}));
+                }
                 turns.push(json!({
-                    "id":turn, "status":status, "itemsView":"full", "items":[
-                        {"type":"userMessage","content":[{"type":"text","text":t.input}]},
-                        {"type":"agentMessage","text":reply}
-                    ]
+                    "id":turn, "status":status, "itemsView":"full", "items":items
                 }));
-                append_rollout(&state, turn, &t.input, reply);
+                append_rollout(&state, turn, &t.inputs, reply, status);
                 std::fs::write(path, state.to_string()).expect("write synthetic thread");
             }
             t.tokens += 100;
@@ -434,6 +459,12 @@ impl Fake {
                 );
                 if !steered.is_empty() {
                     let text = format!("steered: {}", steered.join(" "));
+                    lock(&self)
+                        .threads
+                        .get_mut(&thread)
+                        .expect("thread")
+                        .reply
+                        .clone_from(&text);
                     notify(
                         "item/completed",
                         json!({ "item": { "type": "agentMessage", "id": id, "text": text }, "threadId": thread, "turnId": turn, "completedAtMs": 0 }),
@@ -527,14 +558,23 @@ impl Fake {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let turn = self.id("turn");
+                // A process ID can be reused after a cold restart.
+                let mut turn = self.id("turn");
+                if let Some(saved) = self.fixture.as_deref().and_then(read_fixture)
+                    && let Some(turns) = saved["thread"]["turns"].as_array()
+                {
+                    while turns.iter().any(|t| t["id"] == turn) {
+                        turn = self.id("turn");
+                    }
+                }
                 {
                     let mut s = lock(self);
                     let Some(t) = s.threads.get_mut(&thread_id) else {
                         drop(s);
                         return err(format!("thread not found: {thread_id}"));
                     };
-                    t.input.clone_from(&text);
+                    t.inputs = vec![text.clone()];
+                    t.steered.clear();
                     t.reply.clear();
                     t.turn = Some(turn.clone());
                     t.interrupted = false;
@@ -557,17 +597,38 @@ impl Fake {
                     };
                     return err(format!("no active turn to {what}"));
                 };
+                let expected = if method == "turn/steer" {
+                    "expectedTurnId"
+                } else {
+                    "turnId"
+                };
+                if p[expected].as_str() != t.turn.as_deref() {
+                    return err("stale native turn ID".into());
+                }
                 if method == "turn/steer" {
                     let text = p
                         .pointer("/input/0/text")
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    t.inputs.push(text.clone());
                     t.steered.push(text);
-                    let turn = t.turn.clone();
+                    if std::env::var("FAKE_CODEX_STEER").as_deref() == Ok("error") {
+                        drop(s);
+                        return err("uncertain steer".into());
+                    }
+                    let turn = if std::env::var("FAKE_CODEX_STEER").as_deref() == Ok("wrong") {
+                        Some("another-turn".to_owned())
+                    } else {
+                        t.turn.clone()
+                    };
                     drop(s);
                     ok(json!({ "turnId": turn }));
                 } else {
+                    if std::env::var("FAKE_CODEX_ABORT").as_deref() == Ok("crash") {
+                        ok(json!({}));
+                        std::process::exit(2);
+                    }
                     t.interrupted = true;
                     drop(s);
                     ok(json!({}));

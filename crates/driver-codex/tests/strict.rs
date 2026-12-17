@@ -164,7 +164,7 @@ async fn import_checks_all_pages_and_reopens_the_original_history_after_a_turn()
     let updated = adopted
         .opened
         .live
-        .history_checkpoint(&adopted.commitment)
+        .history_checkpoint(&adopted.commitment, TurnStatus::Completed)
         .await
         .unwrap();
     assert_eq!(updated.turn_count, 3);

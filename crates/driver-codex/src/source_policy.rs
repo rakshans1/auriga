@@ -69,6 +69,11 @@ struct Event {
 }
 
 #[derive(Deserialize)]
+struct Abort {
+    reason: String,
+}
+
+#[derive(Deserialize)]
 struct Context {
     cwd: String,
     approval_policy: String,
@@ -123,6 +128,7 @@ fn verify_records(
     thread: &str,
     last_turn: &str,
     cwd: &Path,
+    interrupted: bool,
 ) -> Result<(), Failure> {
     let mut line = Vec::new();
     let mut header = false;
@@ -179,17 +185,43 @@ fn verify_records(
                 let event: Record<Event> = serde_json::from_slice(&line).map_err(|_| invalid())?;
                 let matching = event.payload.turn_id.as_deref() == Some(last_turn);
                 match event.payload.kind.as_str() {
-                    "task_started" if !current => started = Some(matching),
+                    "task_started" if !current && started != Some(true) => started = Some(matching),
                     "task_started" => return Err(invalid()),
-                    "task_complete" if matching == current => completed = Some(matching),
-                    "task_complete" => return Err(invalid()),
+                    "task_complete" | "turn_aborted"
+                        if !current && !matching && started != Some(true) =>
+                    {
+                        completed = Some(false);
+                    }
+                    "task_complete" | "turn_aborted"
+                        if current
+                            && matching
+                            && completed != Some(true)
+                            && (event.payload.kind == "turn_aborted") == interrupted =>
+                    {
+                        if interrupted {
+                            let abort: Record<Abort> =
+                                serde_json::from_slice(&line).map_err(|_| invalid())?;
+                            if abort.payload.reason != "interrupted" {
+                                return Err(invalid());
+                            }
+                        }
+                        completed = Some(true);
+                    }
+                    "task_complete" | "turn_aborted" => return Err(invalid()),
                     _ => {}
                 }
             }
             _ => {}
         }
     }
-    if current && started != Some(false) && completed != Some(false) {
+    // Legacy completed source contexts may omit lifecycle records. An
+    // interruption always requires both matching persisted boundaries.
+    let valid_markers = if interrupted {
+        started == Some(true) && completed == Some(true)
+    } else {
+        started != Some(false) && completed != Some(false)
+    };
+    if current && valid_markers {
         Ok(())
     } else {
         Err(invalid())
@@ -205,6 +237,7 @@ pub(super) async fn verify_rollout(
     thread: &str,
     last_turn: &str,
     cwd: &Path,
+    interrupted: bool,
 ) -> Result<(), Failure> {
     let (path, thread, last_turn, cwd) = (
         path.to_owned(),
@@ -237,6 +270,7 @@ pub(super) async fn verify_rollout(
             &thread,
             &last_turn,
             &cwd,
+            interrupted,
         )?;
         let after = path.symlink_metadata().map_err(|_| invalid())?;
         if snapshot(&before) != snapshot(&after)
@@ -278,16 +312,58 @@ mod tests {
         let path = cwd.join("rollout-test.jsonl");
         let mut data = records(&cwd);
         std::fs::write(&path, lines(&data)).unwrap();
-        verify_rollout(&path, "thread", "last", &cwd).await.unwrap();
-        assert!(verify_rollout(&path, "other", "last", &cwd).await.is_err());
-        assert!(verify_rollout(&path, "thread", "old", &cwd).await.is_err());
+        verify_rollout(&path, "thread", "last", &cwd, false)
+            .await
+            .unwrap();
+        assert!(
+            verify_rollout(&path, "other", "last", &cwd, false)
+                .await
+                .is_err()
+        );
+        assert!(
+            verify_rollout(&path, "thread", "old", &cwd, false)
+                .await
+                .is_err()
+        );
         let link = cwd.join("rollout-link.jsonl");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        assert!(verify_rollout(&link, "thread", "last", &cwd).await.is_err());
+        assert!(
+            verify_rollout(&link, "thread", "last", &cwd, false)
+                .await
+                .is_err()
+        );
         data[3]["payload"]["sandbox_policy"]["network_access"] = json!(false);
         data[3]["payload"]["approvals_reviewer"] = json!("user");
         std::fs::write(&path, lines(&[data[0].clone(), data[3].clone()])).unwrap();
-        verify_rollout(&path, "thread", "last", &cwd).await.unwrap();
+        verify_rollout(&path, "thread", "last", &cwd, false)
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn interruption_requires_a_matching_start_context_and_abort() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let mut data = records(&cwd);
+        let verify = |data: &[Value], interrupted| {
+            verify_records(lines(data).as_bytes(), "thread", "last", &cwd, interrupted)
+        };
+        assert!(verify(&data, true).is_err());
+        data[5]["payload"]["type"] = json!("turn_aborted");
+        assert!(verify(&data, true).is_err());
+        data[5]["payload"]["reason"] = json!("superseded");
+        assert!(verify(&data, true).is_err());
+        data[5]["payload"]["reason"] = json!("interrupted");
+        assert!(verify(&data, true).is_ok());
+        assert!(verify(&data, false).is_err());
+        assert!(verify(&data[..5], true).is_err());
+        for i in [2, 5] {
+            let mut broken = data.clone();
+            broken[i]["payload"]["turn_id"] = json!("different");
+            assert!(verify(&broken, true).is_err());
+            broken.remove(i);
+            assert!(verify(&broken, true).is_err());
+        }
     }
 
     #[test]
@@ -325,7 +401,7 @@ mod tests {
             let mut data = original.clone();
             data[index]["payload"][field] = value;
             assert!(
-                verify_records(lines(&data).as_bytes(), "thread", "last", &cwd).is_err(),
+                verify_records(lines(&data).as_bytes(), "thread", "last", &cwd, false).is_err(),
                 "{index} {field}"
             );
         }
@@ -335,7 +411,9 @@ mod tests {
                 .as_object_mut()
                 .unwrap()
                 .remove("turn_id");
-            assert!(verify_records(lines(&data).as_bytes(), "thread", "last", &cwd).is_err());
+            assert!(
+                verify_records(lines(&data).as_bytes(), "thread", "last", &cwd, false).is_err()
+            );
         }
         let full = lines(&original);
         for malformed in [
@@ -354,7 +432,7 @@ mod tests {
                 "\"approval_policy\":\"never\",\"approval_policy\":\"on-request\"",
             ),
         ] {
-            assert!(verify_records(malformed.as_bytes(), "thread", "last", &cwd).is_err());
+            assert!(verify_records(malformed.as_bytes(), "thread", "last", &cwd, false).is_err());
         }
     }
 }

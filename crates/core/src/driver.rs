@@ -150,6 +150,7 @@ pub trait Live: Send {
     async fn history_checkpoint(
         &mut self,
         _previous: &HistoryCommitment,
+        _status: TurnStatus,
     ) -> Result<HistoryCommitment, Failure> {
         Err(Failure::new(
             FailureClass::ResumeLost,

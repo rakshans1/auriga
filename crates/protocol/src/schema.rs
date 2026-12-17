@@ -50,6 +50,8 @@ pub fn protocol_schema() -> Value {
         SessionListResult,
         SessionDetail,
         TurnStartParams,
+        TurnSteerParams,
+        TurnInterruptParams,
         TurnStartResult,
         InterruptResult,
         RespondParams,

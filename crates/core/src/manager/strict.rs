@@ -244,6 +244,7 @@ impl Inner {
         sess: &Sess,
         generation: u64,
         turn: &TurnId,
+        status: TurnStatus,
     ) -> Result<()> {
         let mut slot = sess.live.lock().await;
         let live = slot
@@ -254,7 +255,7 @@ impl Inner {
             .history_commitment
             .filter(|c| c.pending)
             .ok_or_else(|| lost("missing strict send intent"))?;
-        let next = live.history_checkpoint(&pending).await?;
+        let next = live.history_checkpoint(&pending, status).await?;
         {
             let rt = sess.rt();
             if rt.generation != generation || rt.current.as_ref() != Some(turn) || !rt.is_live {

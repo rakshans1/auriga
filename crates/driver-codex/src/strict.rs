@@ -211,7 +211,14 @@ async fn handshake(
         if check.source_policy.is_some()
             && let Some(last) = before.last()
         {
-            super::source_policy::verify_rollout(&source, id, last, &spec.cwd).await?;
+            super::source_policy::verify_rollout(
+                &source,
+                id,
+                last,
+                &spec.cwd,
+                before.last_interrupted(),
+            )
+            .await?;
         }
         // Overrides would hide stale source settings. Resume only by native thread ID.
         params.as_object_mut().unwrap().remove("cwd");
@@ -352,7 +359,14 @@ impl Binding {
         if self.check.source_policy.is_some()
             && let Some(last) = current.last()
         {
-            super::source_policy::verify_rollout(&source, thread, last, &self.spec.cwd).await?;
+            super::source_policy::verify_rollout(
+                &source,
+                thread,
+                last,
+                &self.spec.cwd,
+                current.last_interrupted(),
+            )
+            .await?;
         }
         let bytes = rollout(&source, Some(previous), false, thread, appended).await?;
         Ok(current.commitment(bytes))
