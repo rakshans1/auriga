@@ -32,9 +32,27 @@ fn claim(home: &str, id: &str) -> Result<File> {
         .write(true)
         .open(Path::new(home).join(format!(".auriga-{uuid}.lock")))
         .map_err(|_| CoreError::InvalidState("cannot open Codex ownership lock".into()))?;
-    lock.try_lock()
-        .map_err(|_| CoreError::InvalidState("Codex thread already locked".into()))?;
+    lock.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => {
+            CoreError::InvalidState("Codex thread already locked".into())
+        }
+        std::fs::TryLockError::Error(e) => {
+            CoreError::InvalidState(format!("cannot lock Codex thread: {e}"))
+        }
+    })?;
     Ok(lock)
+}
+
+// Closing the last local descriptor may leave the lock held by a
+// duplicate inherited during a concurrent spawn. Release it explicitly
+// after the durable transition, retaining the handle on error for retry.
+fn release(owner: &mut Option<File>) -> Result<()> {
+    if let Some(lock) = owner {
+        lock.unlock()
+            .map_err(|e| CoreError::InvalidState(format!("cannot unlock Codex thread: {e}")))?;
+        *owner = None;
+    }
+    Ok(())
 }
 
 impl SessionManager {
@@ -269,6 +287,7 @@ impl Inner {
         let _gate = sess.lifecycle.lock().await;
         let info = self.info(&sess.id)?;
         if info.state == SessionState::Ended {
+            release(&mut sess.rt().owner)?;
             return Ok(info);
         }
         if !matches!(info.state, SessionState::Idle | SessionState::Done)
@@ -283,7 +302,27 @@ impl Inner {
         let _guard = self.previous_writer(&info.id)?;
         self.ensure_claim(sess, &info)?;
         self.transition(&sess.id, SessionState::Ended, None)?;
-        sess.rt().owner.take();
+        release(&mut sess.rt().owner)?;
         self.info(&sess.id)
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn release_does_not_wait_for_a_duplicate_descriptor_to_close() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path().to_str().unwrap();
+        let id = "00000000-0000-7000-8000-000000000001";
+        let mut owner = Some(claim(home, id).unwrap());
+        let duplicate = owner.as_ref().unwrap().try_clone().unwrap();
+        assert!(claim(home, id).is_err());
+        release(&mut owner).unwrap();
+        let next = claim(home, id).unwrap();
+        drop(duplicate);
+        assert!(claim(home, id).is_err());
+        drop(next);
     }
 }
