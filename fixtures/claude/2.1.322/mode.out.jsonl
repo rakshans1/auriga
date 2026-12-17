@@ -1,0 +1,3 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{}}}
+{"type":"control_response","response":{"subtype":"success","request_id":"req_2","response":{"mode":"acceptEdits"}}}
+{"type":"control_response","response":{"subtype":"error","request_id":"req_3","error":"Invalid mode"}}

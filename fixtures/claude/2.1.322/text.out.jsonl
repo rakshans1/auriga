@@ -1,0 +1,11 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{}}}
+{"type":"system","subtype":"init","session_id":"session_text","model":"claude-haiku-5-5"}
+{"type":"stream_event","api_message_id":"msg_text","event":{"type":"message_start","message":{"id":"msg_text"}}}
+{"type":"stream_event","api_message_id":"msg_text","event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}
+{"type":"stream_event","api_message_id":"msg_text","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}}
+{"type":"stream_event","api_message_id":"msg_text","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" there"}}}
+{"type":"assistant","message":{"role":"assistant","id":"msg_text","content":[{"type":"text","text":"hi there"}]}}
+{"type":"stream_event","api_message_id":"msg_text","event":{"type":"content_block_stop","index":0}}
+{"type":"stream_event","api_message_id":"msg_text","event":{"type":"message_stop"}}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day","unifiedWindows":{"seven_day":{"status":"allowed","utilization":0.25,"resetsAt":1893456000}}}}
+{"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":5}}

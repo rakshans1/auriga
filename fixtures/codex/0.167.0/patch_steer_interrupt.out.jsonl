@@ -1,0 +1,19 @@
+{"id":1,"result":{"userAgent":"auriga/0.167.0 (fixture)"}}
+{"id":2,"result":{"thread":{"id":"thread-patch_steer_interrupt"}}}
+{"id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress"}}}
+{"method":"turn/started","params":{"threadId":"thread-patch_steer_interrupt","turn":{"id":"turn-1","items":[],"status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-1","item":{"type":"fileChange","id":"patch-1","changes":[{"path":"/tmp/work/hello.txt","kind":{"type":"add"},"diff":"hi\n"}],"status":"inProgress"}}}
+{"id":0,"method":"item/fileChange/requestApproval","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-1","itemId":"patch-1"}}
+{"method":"item/completed","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-1","item":{"type":"fileChange","id":"patch-1","changes":[{"path":"/tmp/work/hello.txt","kind":{"type":"add"},"diff":"hi\n"}],"status":"completed"}}}
+{"method":"item/started","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-1","item":{"type":"agentMessage","id":"message-turn-1","text":""}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-1","itemId":"message-turn-1","delta":"do"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-1","itemId":"message-turn-1","delta":"ne"}}
+{"method":"item/completed","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-1","item":{"type":"agentMessage","id":"message-turn-1","text":"done"}}}
+{"method":"turn/completed","params":{"threadId":"thread-patch_steer_interrupt","turn":{"id":"turn-1","items":[],"status":"completed"}}}
+{"id":4,"result":{"turn":{"id":"turn-2","items":[],"status":"inProgress"}}}
+{"method":"turn/started","params":{"threadId":"thread-patch_steer_interrupt","turn":{"id":"turn-2","items":[],"status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-2","item":{"type":"commandExecution","id":"command-1","command":"/bin/zsh -lc 'sleep 20'","cwd":"/tmp/work","status":"inProgress"}}}
+{"id":1,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-2","itemId":"command-1","kind":"command","availableDecisions":["accept","decline","cancel"],"command":"/bin/zsh -lc 'sleep 20'","cwd":"/tmp/work"}}
+{"id":5,"result":{"turnId":"turn-2"}}
+{"id":6,"result":{}}
+{"method":"turn/completed","params":{"threadId":"thread-patch_steer_interrupt","turn":{"id":"turn-2","items":[],"status":"interrupted"}}}

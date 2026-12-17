@@ -1,0 +1,6 @@
+{"type":"control_request","request_id":"req_1","request":{"subtype":"initialize","hooks":{}}}
+{"type":"user","message":{"role":"user","content":"Create hello.txt"},"parent_tool_use_id":null,"session_id":"session_approve"}
+{"type":"control_response","response":{"subtype":"success","request_id":"req_write","response":{"behavior":"allow","toolUseID":"toolu_write","updatedInput":{"file_path":"/example/hello.txt","content":"hi\n"}}}}
+{"type":"user","message":{"role":"user","content":"List and read hello.txt"},"parent_tool_use_id":null,"session_id":"session_approve"}
+{"type":"user","message":{"role":"user","content":"Change hi to hey"},"parent_tool_use_id":null,"session_id":"session_approve"}
+{"type":"control_response","response":{"subtype":"success","request_id":"req_edit","response":{"behavior":"allow","toolUseID":"toolu_edit","updatedInput":{"file_path":"/example/hello.txt","old_string":"hi","new_string":"hey"}}}}

@@ -1,0 +1,17 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Create hello.txt"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"tool_call","toolCallId":"call-write","title":"Write /tmp/example/hello.txt","_meta":{"x.ai/tool":{"name":"write","kind":"write"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-write","title":"Write /tmp/example/hello.txt","_meta":{"x.ai/tool":{"name":"write","kind":"write"}},"rawInput":{"file_path":"/tmp/example/hello.txt","content":"hi\n"},"kind":"edit","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-write","status":"completed","content":[{"type":"diff","path":"/tmp/example/hello.txt","oldText":null,"newText":"hi\n"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Created."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"List files"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"tool_call","toolCallId":"call-list","title":"ls","_meta":{"x.ai/tool":{"name":"bash","kind":"execute"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-list","title":"ls","_meta":{"x.ai/tool":{"name":"bash","kind":"execute"}},"rawInput":{"command":"ls","description":"list"},"kind":"execute","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-list","status":"completed","rawOutput":{"exit_code":0,"output_for_prompt":"hello.txt\n"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello.txt"}}}}
+{"jsonrpc":"2.0","id":2,"result":{}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hello.txt"}}}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"example-e2e","update":{"sessionUpdate":"turn_completed","prompt_id":"p3","stop_reason":"end_turn"}}}
+{"jsonrpc":"2.0","method":"_x.ai/session/prompt_complete","params":{"sessionId":"example-e2e","promptId":"p3","stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}

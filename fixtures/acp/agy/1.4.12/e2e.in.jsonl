@@ -1,0 +1,3 @@
+{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}},"id":1}
+{"jsonrpc":"2.0","method":"session/new","params":{"cwd":"/tmp/example","mcpServers":[]},"id":2}
+{"jsonrpc":"2.0","method":"session/prompt","params":{"sessionId":"example-e2e","prompt":[{"type":"text","text":"Hello"}]},"id":3}

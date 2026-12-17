@@ -1,0 +1,8 @@
+{"type":"control_request","request_id":"req_1","request":{"subtype":"initialize","hooks":{}}}
+{"type":"user","message":{"role":"user","content":"Create denied.txt"},"parent_tool_use_id":null,"session_id":"session_deny"}
+{"type":"control_response","response":{"subtype":"success","request_id":"req_deny","response":{"behavior":"deny","toolUseID":"toolu_deny","message":"Denied","interrupt":false}}}
+{"type":"user","message":{"role":"user","content":"Create stopped.txt"},"parent_tool_use_id":null,"session_id":"session_deny"}
+{"type":"control_response","response":{"subtype":"success","request_id":"req_stop","response":{"behavior":"deny","toolUseID":"toolu_stop","message":"Denied","interrupt":true}}}
+{"type":"user","message":{"role":"user","content":"Count"},"parent_tool_use_id":null,"session_id":"session_deny"}
+{"type":"control_request","request_id":"req_interrupt","request":{"subtype":"interrupt"}}
+{"type":"user","message":{"role":"user","content":"Greeting"},"parent_tool_use_id":null,"session_id":"session_deny"}

@@ -1,0 +1,13 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Create hello.txt"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"tool_call","toolCallId":"call-write","title":"Write /tmp/example/hello.txt","_meta":{"x.ai/tool":{"name":"write","kind":"write"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-write","title":"Write /tmp/example/hello.txt","_meta":{"x.ai/tool":{"name":"write","kind":"write"}},"rawInput":{"file_path":"/tmp/example/hello.txt","content":"hi\n"},"kind":"edit","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-write","status":"completed","content":[{"type":"diff","path":"/tmp/example/hello.txt","oldText":null,"newText":"hi\n"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Created."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Remove hello.txt"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"tool_call","toolCallId":"call-remove","title":"rm hello.txt","_meta":{"x.ai/tool":{"name":"bash","kind":"execute"}}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-remove","title":"rm hello.txt","_meta":{"x.ai/tool":{"name":"bash","kind":"execute"}},"rawInput":{"command":"rm hello.txt","description":"Remove example file"},"kind":"execute","status":"in_progress"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-remove","status":"completed","rawOutput":{"exit_code":0,"output_for_prompt":"exit: 0\n"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-cancel","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Removed."}}}}
+{"jsonrpc":"2.0","id":2,"result":{}}

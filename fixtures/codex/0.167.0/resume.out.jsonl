@@ -1,0 +1,7 @@
+{"id":1,"result":{"userAgent":"auriga/0.167.0 (fixture)"}}
+{"id":2,"result":{"thread":{"id":"sample-thread"}}}
+{"id":3,"error":{"code":-32600,"message":"no rollout found for thread id missing-thread"}}
+{"id":4,"error":{"code":-32600,"message":"invalid session id"}}
+{"id":5,"error":{"code":-32600,"message":"no active turn to steer"}}
+{"id":6,"error":{"code":-32600,"message":"no active turn to interrupt"}}
+{"id":7,"result":{"status":"unsubscribed"}}

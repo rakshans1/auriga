@@ -1,0 +1,9 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"example-text"}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"example-text","update":{"sessionUpdate":"model_changed","model_id":"grok-4.7"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-text","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Example "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-text","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thought"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-text","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi"}}}}
+{"jsonrpc":"2.0","method":"_x.ai/session_notification","params":{"sessionId":"example-text","update":{"sessionUpdate":"turn_completed","prompt_id":"p3","stop_reason":"end_turn","usage":{"inputTokens":100,"outputTokens":10,"cachedReadTokens":20,"costUsdTicks":12340000}}}}
+{"jsonrpc":"2.0","method":"_x.ai/session/prompt_complete","params":{"sessionId":"example-text","promptId":"p3","stopReason":"end_turn"}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}

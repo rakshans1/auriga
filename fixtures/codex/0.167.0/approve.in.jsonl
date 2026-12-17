@@ -1,0 +1,8 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"auriga","version":"0.1.0"}}}
+{"jsonrpc":"2.0","method":"initialized"}
+{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":"/tmp/work","approvalPolicy":"untrusted"}}
+{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{"threadId":"thread-approve","input":[{"type":"text","text":"Check the README and test exit status 255.","text_elements":[]}]}}
+{"jsonrpc":"2.0","id":0,"result":{"decision":"accept"}}
+{"jsonrpc":"2.0","id":1,"result":{"decision":"accept"}}
+{"jsonrpc":"2.0","id":4,"method":"turn/start","params":{"threadId":"thread-approve","input":[{"type":"text","text":"Create sample.txt.","text_elements":[]}]}}
+{"jsonrpc":"2.0","id":2,"result":{"decision":"decline"}}

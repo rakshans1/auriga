@@ -1,0 +1,8 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"auriga","version":"0.1.0"}}}
+{"jsonrpc":"2.0","method":"initialized"}
+{"jsonrpc":"2.0","id":2,"method":"thread/resume","params":{"threadId":"sample-thread"}}
+{"jsonrpc":"2.0","id":3,"method":"thread/resume","params":{"threadId":"missing-thread"}}
+{"jsonrpc":"2.0","id":4,"method":"thread/resume","params":{"threadId":"invalid"}}
+{"jsonrpc":"2.0","id":5,"method":"turn/steer","params":{"threadId":"sample-thread","expectedTurnId":"idle-turn","input":[{"type":"text","text":"Continue.","text_elements":[]}]}}
+{"jsonrpc":"2.0","id":6,"method":"turn/interrupt","params":{"threadId":"sample-thread","turnId":"idle-turn"}}
+{"jsonrpc":"2.0","id":7,"method":"thread/unsubscribe","params":{"threadId":"sample-thread"}}

@@ -1,0 +1,30 @@
+{"id":1,"result":{"userAgent":"auriga/0.167.0 (fixture)"}}
+{"id":2,"result":{"thread":{"id":"thread-approve"}}}
+{"id":3,"result":{"turn":{"id":"turn-1","items":[],"status":"inProgress"}}}
+{"method":"turn/started","params":{"threadId":"thread-approve","turn":{"id":"turn-1","items":[],"status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"thread-approve","turnId":"turn-1","item":{"type":"commandExecution","id":"command-0","command":"/bin/zsh -lc 'cat README.md && echo ok'","cwd":"/tmp/work","status":"inProgress"}}}
+{"id":0,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-approve","turnId":"turn-1","itemId":"command-0","kind":"command","availableDecisions":["accept","decline","cancel"],"command":"/bin/zsh -lc 'cat README.md && echo ok'","cwd":"/tmp/work"}}
+{"method":"item/completed","params":{"threadId":"thread-approve","turnId":"turn-1","item":{"type":"commandExecution","id":"command-0","command":"/bin/zsh -lc 'cat README.md && echo ok'","cwd":"/tmp/work","status":"completed","exitCode":0}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-approve","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":10,"outputTokens":2,"cachedInputTokens":0,"totalTokens":12},"last":{"inputTokens":10,"outputTokens":2,"cachedInputTokens":0,"totalTokens":12}}}}
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":10080,"resetsAt":1893456000}}}}
+{"method":"item/started","params":{"threadId":"thread-approve","turnId":"turn-1","item":{"type":"commandExecution","id":"command-1","command":"/bin/zsh -lc 'exit 255'","cwd":"/tmp/work","status":"inProgress"}}}
+{"id":1,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-approve","turnId":"turn-1","itemId":"command-1","kind":"command","availableDecisions":["accept","decline","cancel"],"command":"/bin/zsh -lc 'exit 255'","cwd":"/tmp/work"}}
+{"method":"item/completed","params":{"threadId":"thread-approve","turnId":"turn-1","item":{"type":"commandExecution","id":"command-1","command":"/bin/zsh -lc 'exit 255'","cwd":"/tmp/work","status":"failed","exitCode":255}}}
+{"method":"item/started","params":{"threadId":"thread-approve","turnId":"turn-1","item":{"type":"agentMessage","id":"message-turn-1","text":""}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-approve","turnId":"turn-1","itemId":"message-turn-1","delta":"done"}}
+{"method":"item/completed","params":{"threadId":"thread-approve","turnId":"turn-1","item":{"type":"agentMessage","id":"message-turn-1","text":"done"}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-approve","turnId":"turn-1","tokenUsage":{"total":{"inputTokens":20,"outputTokens":4,"cachedInputTokens":5,"totalTokens":24},"last":{"inputTokens":10,"outputTokens":2,"cachedInputTokens":5,"totalTokens":12}}}}
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":10080,"resetsAt":1893456000}}}}
+{"method":"turn/completed","params":{"threadId":"thread-approve","turn":{"id":"turn-1","items":[],"status":"completed"}}}
+{"id":4,"result":{"turn":{"id":"turn-2","items":[],"status":"inProgress"}}}
+{"method":"turn/started","params":{"threadId":"thread-approve","turn":{"id":"turn-2","items":[],"status":"inProgress"}}}
+{"method":"item/started","params":{"threadId":"thread-approve","turnId":"turn-2","item":{"type":"commandExecution","id":"command-2","command":"/bin/zsh -lc 'touch sample.txt'","cwd":"/tmp/work","status":"inProgress"}}}
+{"id":2,"method":"item/commandExecution/requestApproval","params":{"threadId":"thread-approve","turnId":"turn-2","itemId":"command-2","kind":"command","availableDecisions":["accept","decline","cancel"],"command":"/bin/zsh -lc 'touch sample.txt'","cwd":"/tmp/work"}}
+{"method":"item/completed","params":{"threadId":"thread-approve","turnId":"turn-2","item":{"type":"commandExecution","id":"command-2","command":"/bin/zsh -lc 'touch sample.txt'","cwd":"/tmp/work","status":"declined","exitCode":null}}}
+{"method":"item/started","params":{"threadId":"thread-approve","turnId":"turn-2","item":{"type":"agentMessage","id":"message-turn-2","text":""}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-approve","turnId":"turn-2","itemId":"message-turn-2","delta":"ref"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thread-approve","turnId":"turn-2","itemId":"message-turn-2","delta":"used"}}
+{"method":"item/completed","params":{"threadId":"thread-approve","turnId":"turn-2","item":{"type":"agentMessage","id":"message-turn-2","text":"refused"}}}
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thread-approve","turnId":"turn-2","tokenUsage":{"total":{"inputTokens":30,"outputTokens":6,"cachedInputTokens":10,"totalTokens":36},"last":{"inputTokens":10,"outputTokens":2,"cachedInputTokens":5,"totalTokens":12}}}}
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":10080,"resetsAt":1893456000}}}}
+{"method":"turn/completed","params":{"threadId":"thread-approve","turn":{"id":"turn-2","items":[],"status":"completed"}}}

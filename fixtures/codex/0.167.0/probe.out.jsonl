@@ -1,0 +1,4 @@
+{"id":1,"result":{"userAgent":"auriga/0.167.0 (fixture)"}}
+{"id":2,"result":{"account":{"type":"chatgpt","email":"user@example.com","planType":"plus"}}}
+{"id":3,"result":{"rateLimits":{"limitId":"codex","primary":{"usedPercent":25,"windowDurationMins":10080,"resetsAt":1893456000}}}}
+{"id":4,"result":{"data":[{"id":"example-model","hidden":false},{"id":"hidden-model","hidden":true}]}}

@@ -1,0 +1,9 @@
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"auriga","version":"0.1.0"}}}
+{"jsonrpc":"2.0","method":"initialized"}
+{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{"cwd":"/tmp/work","approvalPolicy":"untrusted"}}
+{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{"threadId":"thread-patch_steer_interrupt","input":[{"type":"text","text":"Add hi to a new hello.txt.","text_elements":[]}]}}
+{"jsonrpc":"2.0","id":0,"result":{"decision":"accept"}}
+{"jsonrpc":"2.0","id":4,"method":"turn/start","params":{"threadId":"thread-patch_steer_interrupt","input":[{"type":"text","text":"Wait 20 seconds.","text_elements":[]}]}}
+{"jsonrpc":"2.0","id":1,"result":{"decision":"accept"}}
+{"jsonrpc":"2.0","id":5,"method":"turn/steer","params":{"threadId":"thread-patch_steer_interrupt","expectedTurnId":"turn-2","input":[{"type":"text","text":"Report elapsed time.","text_elements":[]}]}}
+{"jsonrpc":"2.0","id":6,"method":"turn/interrupt","params":{"threadId":"thread-patch_steer_interrupt","turnId":"turn-2"}}

@@ -1,0 +1,6 @@
+{"jsonrpc":"2.0","method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}},"id":1}
+{"jsonrpc":"2.0","method":"session/new","params":{"cwd":"/tmp/example","mcpServers":[]},"id":2}
+{"jsonrpc":"2.0","method":"session/prompt","params":{"sessionId":"example-approve","prompt":[{"type":"text","text":"Create hello.txt"}],"_meta":{"promptId":"p3"}},"id":3}
+{"jsonrpc":"2.0","id":0,"result":{"outcome":{"outcome":"selected","optionId":"allow_once"}}}
+{"jsonrpc":"2.0","method":"session/prompt","params":{"sessionId":"example-approve","prompt":[{"type":"text","text":"Remove hello.txt"}],"_meta":{"promptId":"p4"}},"id":4}
+{"jsonrpc":"2.0","id":1,"result":{"outcome":{"outcome":"selected","optionId":"reject_once"}}}

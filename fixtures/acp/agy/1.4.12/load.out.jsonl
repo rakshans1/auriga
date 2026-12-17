@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-text","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Hello"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"example-text","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"⚠ Verification Required"}}}}
+{"jsonrpc":"2.0","id":2,"result":{}}

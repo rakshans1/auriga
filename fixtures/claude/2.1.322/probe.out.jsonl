@@ -1,0 +1,1 @@
+{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"account":{"subscriptionType":"Example Plan","apiKeySource":"none"},"models":[{"value":"haiku"}],"claude_code_version":"2.1.322"}}}

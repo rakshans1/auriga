@@ -1,0 +1,5 @@
+You are logged in.
+
+Available models:
+  * grok-4.7 (default)
+  - grok-4.6
