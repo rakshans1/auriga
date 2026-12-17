@@ -559,12 +559,12 @@ impl Fake {
                     .unwrap_or_default()
                     .to_owned();
                 // A process ID can be reused after a cold restart.
-                let mut turn = self.id("turn");
+                let mut turn = self.id("");
                 if let Some(saved) = self.fixture.as_deref().and_then(read_fixture)
                     && let Some(turns) = saved["thread"]["turns"].as_array()
                 {
                     while turns.iter().any(|t| t["id"] == turn) {
-                        turn = self.id("turn");
+                        turn = self.id("");
                     }
                 }
                 {
