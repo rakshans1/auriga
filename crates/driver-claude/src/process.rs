@@ -14,7 +14,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, String>>>>>;
+type ControlReply = oneshot::Sender<Result<Value, String>>;
+type Pending = Arc<Mutex<Option<HashMap<String, ControlReply>>>>;
 
 const STDERR_TAIL: usize = 4096;
 
@@ -88,7 +89,7 @@ pub(crate) fn spawn(
         }
     });
 
-    let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+    let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
     let (raw_tx, raw_rx) = mpsc::unbounded_channel::<Value>();
     let pend = pending.clone();
     tokio::spawn(async move {
@@ -108,7 +109,11 @@ pub(crate) fn spawn(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let waiter = pend.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                let waiter = pend
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_mut()
+                    .and_then(|pending| pending.remove(&id));
                 if let Some(w) = waiter {
                     let res = if r.get("subtype").and_then(Value::as_str) == Some("success") {
                         Ok(r.get("response").cloned().unwrap_or(json!({})))
@@ -127,8 +132,8 @@ pub(crate) fn spawn(
                 break;
             }
         }
-        // EOF: nobody will answer the outstanding control requests.
-        pend.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // EOF: cancel current requests and reject later registrations.
+        *pend.lock().unwrap_or_else(|e| e.into_inner()) = None;
     });
 
     let (kill_tx, kill_rx) = oneshot::channel::<()>();
@@ -172,22 +177,39 @@ impl Proc {
     pub(crate) async fn control(&self, request: Value) -> Result<Value, Failure> {
         let id = format!("auriga_{}", self.next.fetch_add(1, Ordering::Relaxed));
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id.clone(), tx);
-        self.send(&json!({ "type": "control_request", "request_id": id, "request": request }))?;
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            let pending = pending.as_mut().ok_or_else(|| self.control_closed())?;
+            pending.insert(id.clone(), tx);
+        }
+        if let Err(failure) =
+            self.send(&json!({ "type": "control_request", "request_id": id, "request": request }))
+        {
+            if let Some(pending) = self
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                pending.remove(&id);
+            }
+            return Err(failure);
+        }
         match rx.await {
             Ok(Ok(v)) => Ok(v),
             Ok(Err(e)) => Err(Failure::new(FailureClass::ProviderError, e)),
-            Err(_) => Err(Failure::new(
-                FailureClass::Crashed,
-                format!(
-                    "claude exited before answering: {}",
-                    self.stderr_tail().trim()
-                ),
-            )),
+            Err(_) => Err(self.control_closed()),
         }
+    }
+
+    fn control_closed(&self) -> Failure {
+        Failure::new(
+            FailureClass::Crashed,
+            format!(
+                "claude exited before answering: {}",
+                self.stderr_tail().trim()
+            ),
+        )
     }
 
     pub(crate) fn stderr_tail(&self) -> String {
@@ -233,5 +255,34 @@ impl Proc {
 impl Drop for Proc {
     fn drop(&mut self) {
         self.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn control_after_stdout_eof_fails_without_waiting() {
+        let (proc, mut stdout) = spawn(
+            Path::new("/bin/sh"),
+            &["-c".into(), "exit 0".into()],
+            &std::env::temp_dir(),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(stdout.recv().await.is_none());
+        let request = proc.control(json!({ "subtype": "initialize" }));
+        tokio::pin!(request);
+        let result = poll_fn(|cx| {
+            let Poll::Ready(result) = request.as_mut().poll(cx) else {
+                panic!("a closed stdout cannot answer new control requests");
+            };
+            Poll::Ready(result)
+        })
+        .await;
+        assert_eq!(result.unwrap_err().class, FailureClass::Crashed);
     }
 }

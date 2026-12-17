@@ -457,12 +457,12 @@ async fn idle_stop_then_lost_resume_starts_fresh_with_summary() {
         .start_turn(&id, Input::text("second turn"))
         .await
         .unwrap();
-    until(
-        &mut rx,
-        &mut seen,
-        |e| matches!(&e.body, EventBody::SessionNotice { code, .. } if code == "resume_lost"),
-    )
-    .await;
+    let resume_lost = |e: &Event| matches!(&e.body, EventBody::SessionNotice { code, .. } if code == "resume_lost");
+    let outcome = until(&mut rx, &mut seen, |e| resume_lost(e) || is_terminal(e)).await;
+    assert!(
+        resume_lost(&outcome),
+        "expected lost resume, got {outcome:?}"
+    );
     assert_eq!(
         terminal_status(&until(&mut rx, &mut seen, is_terminal).await),
         TurnStatus::Completed

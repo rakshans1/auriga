@@ -20,6 +20,7 @@ use auriga_protocol::*;
 use mapper::{Mapper, PendingPermission, classify_result, permission_response};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -149,54 +150,70 @@ async fn start(
     Failure,
 > {
     let (proc, mut raw) = process::spawn(bin, args, cwd, env)?;
+    let init = proc.control(json!({ "subtype": "initialize", "hooks": null }));
+    let (resp, buffered) = await_initialize(init, &mut raw, || proc.stderr_tail()).await?;
+    Ok((proc, raw, resp, buffered))
+}
+
+async fn await_initialize(
+    init: impl Future<Output = Result<Value, Failure>>,
+    raw: &mut mpsc::UnboundedReceiver<Value>,
+    stderr_tail: impl FnOnce() -> String,
+) -> Result<(Value, Vec<Value>), Failure> {
+    tokio::pin!(init);
+    let deadline = tokio::time::Instant::now() + INIT_TIMEOUT;
+    let timer = tokio::time::sleep_until(deadline);
+    tokio::pin!(timer);
     let mut buffered = Vec::new();
-    let resp = {
-        let init = proc.control(json!({ "subtype": "initialize", "hooks": null }));
-        tokio::pin!(init);
-        let deadline = tokio::time::sleep(INIT_TIMEOUT);
-        tokio::pin!(deadline);
-        let mut eof = false;
-        loop {
-            tokio::select! {
-                r = &mut init => match r {
-                    Ok(v) => break v,
-                    Err(mut f) => {
-                        if let Some(early) = buffered.iter().find(|m: &&Value| m.get("type").and_then(Value::as_str) == Some("result")) {
-                            f = classify_result(early, None).1.unwrap_or(f);
-                        } else {
-                            let tail = proc.stderr_tail();
-                            if !tail.trim().is_empty() {
-                                f = mapper::classify_text(tail.trim(), None, None, None);
-                                if f.class == FailureClass::ProviderError {
-                                    f.class = FailureClass::Crashed;
-                                    f.retryable = true;
-                                }
-                            }
-                        }
-                        return Err(f);
-                    }
-                },
-                m = raw.recv(), if !eof => match m {
-                    Some(m) => {
-                        let failed = m.get("type").and_then(Value::as_str) == Some("result")
-                            && m.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                        if failed {
-                            // Returning drops the process, which kills it.
-                            let f = classify_result(&m, None).1
-                                .unwrap_or_else(|| Failure::new(FailureClass::Crashed, "claude failed to start"));
-                            return Err(f);
-                        }
-                        buffered.push(m);
-                    }
-                    None => eof = true,
-                },
-                _ = &mut deadline => {
-                    return Err(Failure::new(FailureClass::Timeout, "claude did not answer initialize in time"));
+    let failure = loop {
+        tokio::select! {
+            result = &mut init => match result {
+                Ok(response) => return Ok((response, buffered)),
+                Err(failure) => break failure,
+            },
+            Some(message) = raw.recv() => {
+                if let Some(failure) = startup_result_failure(&message) {
+                    return Err(failure);
                 }
+                buffered.push(message);
+            },
+            _ = &mut timer => {
+                return Err(Failure::new(FailureClass::Timeout, "claude did not answer initialize in time"));
             }
         }
     };
-    Ok((proc, raw, resp, buffered))
+    // Losing the control pipe can race the stdout reader. Drain stdout before
+    // reporting a crash so an early result such as resume_lost is classified.
+    if failure.class == FailureClass::Crashed {
+        while let Ok(Some(message)) = tokio::time::timeout_at(deadline, raw.recv()).await {
+            if let Some(failure) = startup_result_failure(&message) {
+                return Err(failure);
+            }
+        }
+    }
+    let tail = stderr_tail();
+    if tail.trim().is_empty() {
+        return Err(failure);
+    }
+    let mut classified = mapper::classify_text(tail.trim(), None, None, None);
+    if classified.class == FailureClass::ProviderError {
+        classified.class = FailureClass::Crashed;
+        classified.retryable = true;
+    }
+    Err(classified)
+}
+
+fn startup_result_failure(message: &Value) -> Option<Failure> {
+    if message.get("type").and_then(Value::as_str) != Some("result")
+        || message.get("is_error").and_then(Value::as_bool) != Some(true)
+    {
+        return None;
+    }
+    Some(
+        classify_result(message, None)
+            .1
+            .unwrap_or_else(|| Failure::new(FailureClass::Crashed, "claude failed to start")),
+    )
 }
 
 #[async_trait]
@@ -406,5 +423,34 @@ impl Live for ClaudeLive {
     async fn close(mut self: Box<Self>) -> Result<(), Failure> {
         self.proc.shutdown().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::{poll_fn, ready};
+    use std::task::Poll;
+
+    #[tokio::test]
+    async fn lost_resume_result_outlives_the_control_pipe() {
+        let (stdout, mut raw) = mpsc::unbounded_channel();
+        let control = ready(Err(Failure::new(FailureClass::Crashed, "broken pipe")));
+        let handshake = await_initialize(control, &mut raw, String::new);
+        tokio::pin!(handshake);
+        poll_fn(|cx| {
+            assert!(handshake.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        stdout
+            .send(json!({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": true,
+                "errors": ["No conversation found with session ID: example"]
+            }))
+            .unwrap();
+        assert_eq!(handshake.await.unwrap_err().class, FailureClass::ResumeLost);
     }
 }
