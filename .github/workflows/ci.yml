@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Rust components and just
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          brew install just
+      - name: Check workspace
+        run: |
+          cargo fetch --locked
+          just check

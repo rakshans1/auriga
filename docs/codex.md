@@ -1,9 +1,9 @@
 # The codex driver
 
-How auriga drives `codex` (verified against codex-cli 0.167.0 with gpt-6-luna; recordings in
-[`fixtures/codex/0.167.0`](../fixtures/codex/0.167.0)). The protocol is `codex app-server`'s
-JSON-RPC 2.0; `codex app-server generate-json-schema --out DIR` (or `generate-ts`) prints the
-installed version's full schema, and the shapes below were checked against it.
+How auriga drives `codex`, verified against codex-cli 0.167.0. To get the JSON-RPC schema for the
+installed version, run `codex app-server generate-json-schema --out DIR` or use `generate-ts`.
+The test fixtures are synthetic examples of the verified message shapes.
+[`fixtures/codex/0.167.0`](../fixtures/codex/0.167.0)
 
 ## Process
 
@@ -11,10 +11,10 @@ installed version's full schema, and the shapes below were checked against it.
 codex app-server        # cwd = temp dir; one process per account, shared by its sessions
 ```
 
-- One app-server per account: the default account (`CODEX_HOME` and `CODEX_SQLITE_HOME` removed
-  from the environment) or an added one (`CODEX_HOME=<dir>`, `CODEX_SQLITE_HOME=$HOME/.codex`, as
-  frnk does: a fresh per-account state DB times out backfilling). Sessions that opt into API keys get
-  their own server. Each session is one codex **thread** on it.
+- One app-server per account. The default account clears `CODEX_HOME` and `CODEX_SQLITE_HOME`.
+  Added accounts set `CODEX_HOME=<dir>` and use `CODEX_SQLITE_HOME=$HOME/.codex` to avoid backfill
+  timeouts when opening a new state database. Sessions that opt into API keys get their own server.
+  Each session is one Codex thread.
 - The server lives while a session (or a probe) holds it: the last session's idle stop or close
   stops the process. A server that does not answer `turn/interrupt` or `thread/unsubscribe` within
   3 s on close is killed (every session on it sees its process exit and resumes on its next turn).
@@ -52,7 +52,7 @@ codex app-server        # cwd = temp dir; one process per account, shared by its
   including `always_ask`, sees them. An approved command still runs in the sandbox.
 - `auto` lets codex run whatever its sandbox allows. The sandbox has no network in `auto`, so a
   publishing command (`git push`) fails inside it and the model's escalation request reaches
-  `always_ask`. `[eng-call]`
+  `always_ask`.
 - `network: false` also sets `config: {web_search: "disabled"}` (a bad value fails `thread/start`
   with `failed to load configuration: unknown variant …`).
 - Verified live: `ask` asks for commands and patches; `full` asked for `touch c.txt` and auriga

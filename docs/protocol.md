@@ -65,11 +65,11 @@ Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to
 ## Sessions
 
 ```json
-{"id":"ses_01m9360rstezja9ay0zty5ntcn","provider":"claude","account":"default",
- "native_id":"d89c779d-ea04-4038-aa0e-1939cc761b1e","cwd":"/private/tmp/auriga-e2e","model":"haiku",
- "policy":{"mode":"ask"},"labels":{"consumer":"worklog","worklog.run_id":"r_42"},
+{"id":"ses_01j00000000000000000000001","provider":"claude","account":"default",
+ "native_id":"00000000-0000-4000-8000-000000000001","cwd":"/tmp/example-project","model":"haiku",
+ "policy":{"mode":"ask"},"labels":{"consumer":"example-ui","run_id":"run-42"},
  "state":"done","title":"list files then create hello.txt",
- "created_at":"2026-12-05T13:24:14.201Z","updated_at":"2026-12-05T13:24:31.402Z",
+ "created_at":"2026-01-15T09:00:00Z","updated_at":"2026-01-15T09:00:12Z",
  "turns":1,"pending_requests":0,"live":true,"last_cursor":61}
 ```
 
@@ -86,7 +86,7 @@ Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to
 
 ### States
 
-The five words frnk's sidebar uses:
+The session state has five possible values.
 
 | state | meaning |
 | --- | --- |
@@ -99,7 +99,7 @@ The five words frnk's sidebar uses:
 ### Policy
 
 ```json
-{"mode":"auto_edits","allow_dirs":["/workspace/notes"],"network":true,"always_ask":["deploy"],"allow_api_keys":false}
+{"mode":"auto_edits","allow_dirs":["/tmp/example-notes"],"network":true,"always_ask":["deploy"],"allow_api_keys":false}
 ```
 
 | mode | Claude mapping | auriga answers by itself |
@@ -218,48 +218,47 @@ to `destination: "session"`, so nothing is written to the user's settings files.
 ### Subscribe (with replay) and start a turn
 
 ```json
-→ {"jsonrpc":"2.0","id":1,"method":"session.create","params":{"provider":"claude","cwd":"/private/tmp/auriga-e2e","model":"haiku","policy":{"mode":"ask"},"labels":{"consumer":"worklog"}}}
-← {"jsonrpc":"2.0","id":1,"result":{"session":{"id":"ses_01m9360rstezja9ay0zty5ntcn","state":"idle","live":false,"last_cursor":1,…}}}
-→ {"jsonrpc":"2.0","id":2,"method":"events.subscribe","params":{"filter":{"sessions":["ses_01m9360rstezja9ay0zty5ntcn"]},"after_cursor":0}}
+→ {"jsonrpc":"2.0","id":1,"method":"session.create","params":{"provider":"claude","cwd":"/tmp/example-project","model":"haiku","policy":{"mode":"ask"},"labels":{"consumer":"example-ui"}}}
+← {"jsonrpc":"2.0","id":1,"result":{"session":{"id":"ses_01j00000000000000000000001","state":"idle","live":false,"last_cursor":1,…}}}
+→ {"jsonrpc":"2.0","id":2,"method":"events.subscribe","params":{"filter":{"sessions":["ses_01j00000000000000000000001"]},"after_cursor":0}}
 ← {"jsonrpc":"2.0","id":2,"result":{"subscription":"sub_1","cursor":1}}
-← {"jsonrpc":"2.0","method":"event","params":{"subscription":"sub_1","event":{"cursor":1,"session":"ses_01m9360rstezja9ay0zty5ntcn","seq":1,"at":"2026-12-05T13:24:14.201Z","type":"session.created","info":{…}}}}
-→ {"jsonrpc":"2.0","id":3,"method":"turn.start","params":{"session":"ses_01m9360rstezja9ay0zty5ntcn","input":{"text":"In five words or fewer: which file did you edit?"}}}
-← {"jsonrpc":"2.0","id":3,"result":{"turn":"turn_01m936391wedcrjs6wk5zmn717","queued":false}}
+← {"jsonrpc":"2.0","method":"event","params":{"subscription":"sub_1","event":{"cursor":1,"session":"ses_01j00000000000000000000001","seq":1,"at":"2026-01-15T09:00:00Z","type":"session.created","info":{…}}}}
+→ {"jsonrpc":"2.0","id":3,"method":"turn.start","params":{"session":"ses_01j00000000000000000000001","input":{"text":"In five words or fewer: which file did you edit?"}}}
+← {"jsonrpc":"2.0","id":3,"result":{"turn":"turn_01j00000000000000000000002","queued":false}}
 ```
 
 ### A streamed turn
 
-The events below are recorded from a real session (claude 2.1.322, haiku); `session` and `at` are
-omitted for width.
+This synthetic event sequence omits `session` and `at` for readability.
 
 ```json
-{"cursor":122,"seq":122,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"turn.started","input":{"text":"In five words or fewer: which file did you edit?"}}
+{"cursor":122,"seq":122,"turn":"turn_01j00000000000000000000002","type":"turn.started","input":{"text":"In five words or fewer: which file did you edit?"}}
 {"cursor":123,"seq":123,"type":"session.state","state":"working"}
-{"cursor":124,"seq":124,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.started","item":{"id":"msg_011ChietaR7qiqtsKtAXYKPd:0","status":"in_progress","kind":"message","text":""}}
-{"cursor":125,"seq":125,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.delta","item_id":"msg_011ChietaR7qiqtsKtAXYKPd:0","field":"text","delta":"h"}
-{"cursor":126,"seq":126,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.delta","item_id":"msg_011ChietaR7qiqtsKtAXYKPd:0","field":"text","delta":"ello.txt,"}
-{"cursor":127,"seq":127,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.delta","item_id":"msg_011ChietaR7qiqtsKtAXYKPd:0","field":"text","delta":" in /private/tmp/"}
-{"cursor":128,"seq":128,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.delta","item_id":"msg_011ChietaR7qiqtsKtAXYKPd:0","field":"text","delta":"auriga-e2e."}
-{"cursor":129,"seq":129,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.completed","item":{"id":"msg_011ChietaR7qiqtsKtAXYKPd:0","status":"completed","kind":"message","text":"hello.txt, in /private/tmp/auriga-e2e."}}
-{"cursor":130,"seq":130,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.completed","item":{"id":"rl_5d8f761f-…","status":"completed","kind":"rate_limit","limit_status":"allowed","windows":[{"window":"seven_day","status":"allowed","used_percent":52.0,"reset_at":"2026-12-07T07:00:00.000Z"}]}}
-{"cursor":131,"seq":131,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"item.completed","item":{"id":"usage_aabdddc2-…","status":"completed","kind":"usage","model":"claude-haiku-5-5","input_tokens":6,"output_tokens":24,"cache_read_tokens":…,"cache_write_tokens":…,"cost_usd":0.0047,"duration_ms":…}}
-{"cursor":132,"seq":132,"turn":"turn_01m936391wedcrjs6wk5zmn717","type":"turn.terminal","status":"completed","usage":{…}}
+{"cursor":124,"seq":124,"turn":"turn_01j00000000000000000000002","type":"item.started","item":{"id":"msg_example:0","status":"in_progress","kind":"message","text":""}}
+{"cursor":125,"seq":125,"turn":"turn_01j00000000000000000000002","type":"item.delta","item_id":"msg_example:0","field":"text","delta":"h"}
+{"cursor":126,"seq":126,"turn":"turn_01j00000000000000000000002","type":"item.delta","item_id":"msg_example:0","field":"text","delta":"ello.txt,"}
+{"cursor":127,"seq":127,"turn":"turn_01j00000000000000000000002","type":"item.delta","item_id":"msg_example:0","field":"text","delta":" in /tmp/"}
+{"cursor":128,"seq":128,"turn":"turn_01j00000000000000000000002","type":"item.delta","item_id":"msg_example:0","field":"text","delta":"example-project."}
+{"cursor":129,"seq":129,"turn":"turn_01j00000000000000000000002","type":"item.completed","item":{"id":"msg_example:0","status":"completed","kind":"message","text":"hello.txt, in /tmp/example-project."}}
+{"cursor":130,"seq":130,"turn":"turn_01j00000000000000000000002","type":"item.completed","item":{"id":"rl_example","status":"completed","kind":"rate_limit","limit_status":"allowed","windows":[{"window":"seven_day","status":"allowed","used_percent":25.0,"reset_at":"2026-01-15T13:00:00Z"}]}}
+{"cursor":131,"seq":131,"turn":"turn_01j00000000000000000000002","type":"item.completed","item":{"id":"usage_example","status":"completed","kind":"usage","model":"claude-haiku-5-5","input_tokens":6,"output_tokens":24,"cache_read_tokens":…,"cache_write_tokens":…,"cost_usd":0.001,"duration_ms":…}}
+{"cursor":132,"seq":132,"turn":"turn_01j00000000000000000000002","type":"turn.terminal","status":"completed","usage":{…}}
 {"cursor":133,"seq":133,"type":"session.state","state":"done"}
 ```
 
 ### An approval round trip
 
 ```json
-← {"cursor":68,"seq":68,"turn":"turn_01m9361f9ge0pa3z39gf51wsek","type":"item.started","item":{"id":"toolu_01H9TK4yhqV2pQfbxoq2xTzD","status":"in_progress","kind":"file_change","changes":[{"path":"/private/tmp/auriga-e2e/hello.txt","kind":"update","diff":"-hello\n+hello auriga\n"}]}}
-← {"cursor":69,"seq":69,"turn":"turn_01m9361f9ge0pa3z39gf51wsek","type":"item.started","item":{"id":"req_01m9361jsjetyr1fd50dzs9dgv","status":"in_progress","kind":"request","request_id":"req_01m9361jsjetyr1fd50dzs9dgv","state":"pending","options":["allow","allow_for_session","deny","deny_and_stop"],"request_kind":"approval","approval_kind":"file","title":"Edit /private/tmp/auriga-e2e/hello.txt","detail":"hello.txt","tool_name":"Edit","input":{"file_path":"/private/tmp/auriga-e2e/hello.txt","old_string":"hello","new_string":"hello auriga","replace_all":false},"item_id":"toolu_01H9TK4yhqV2pQfbxoq2xTzD"}}
+← {"cursor":68,"seq":68,"turn":"turn_01j00000000000000000000003","type":"item.started","item":{"id":"toolu_example","status":"in_progress","kind":"file_change","changes":[{"path":"/tmp/example-project/hello.txt","kind":"update","diff":"-hello\n+hello auriga\n"}]}}
+← {"cursor":69,"seq":69,"turn":"turn_01j00000000000000000000003","type":"item.started","item":{"id":"req_01j00000000000000000000004","status":"in_progress","kind":"request","request_id":"req_01j00000000000000000000004","state":"pending","options":["allow","allow_for_session","deny","deny_and_stop"],"request_kind":"approval","approval_kind":"file","title":"Edit /tmp/example-project/hello.txt","detail":"hello.txt","tool_name":"Edit","input":{"file_path":"/tmp/example-project/hello.txt","old_string":"hello","new_string":"hello auriga","replace_all":false},"item_id":"toolu_example"}}
 ← {"cursor":70,"seq":70,"type":"session.state","state":"needs_you"}
-→ {"jsonrpc":"2.0","id":7,"method":"request.respond","params":{"request_id":"req_01m9361jsjetyr1fd50dzs9dgv","decision":{"kind":"allow"},"by":"worklog"}}
-← {"jsonrpc":"2.0","id":7,"result":{"request":{"request_id":"req_01m9361jsjetyr1fd50dzs9dgv","state":"answered","decision":{"kind":"allow"},"answered_by":"worklog",…}}}
-← {"cursor":71,"seq":71,"turn":"turn_01m9361f9ge0pa3z39gf51wsek","type":"item.completed","item":{"id":"req_01m9361jsjetyr1fd50dzs9dgv","status":"completed","kind":"request","state":"answered","decision":{"kind":"allow"},"answered_by":"worklog",…}}
+→ {"jsonrpc":"2.0","id":7,"method":"request.respond","params":{"request_id":"req_01j00000000000000000000004","decision":{"kind":"allow"},"by":"example-ui"}}
+← {"jsonrpc":"2.0","id":7,"result":{"request":{"request_id":"req_01j00000000000000000000004","state":"answered","decision":{"kind":"allow"},"answered_by":"example-ui",…}}}
+← {"cursor":71,"seq":71,"turn":"turn_01j00000000000000000000003","type":"item.completed","item":{"id":"req_01j00000000000000000000004","status":"completed","kind":"request","state":"answered","decision":{"kind":"allow"},"answered_by":"example-ui",…}}
 ← {"cursor":72,"seq":72,"type":"session.state","state":"working"}
-← {"cursor":73,"seq":73,"turn":"turn_01m9361f9ge0pa3z39gf51wsek","type":"item.completed","item":{"id":"toolu_01H9TK4yhqV2pQfbxoq2xTzD","status":"completed","kind":"file_change","changes":[{"path":"/private/tmp/auriga-e2e/hello.txt","kind":"update","diff":"@@ -1,1 +1,1 @@\n-hello\n+hello auriga\n"}]}}
-→ {"jsonrpc":"2.0","id":8,"method":"request.respond","params":{"request_id":"req_01m9361jsjetyr1fd50dzs9dgv","decision":{"kind":"deny"}}}
-← {"jsonrpc":"2.0","id":8,"error":{"code":-32002,"message":"stale request: request req_01m9361jsjetyr1fd50dzs9dgv is already answered","data":{"reason":"stale_request"}}}
+← {"cursor":73,"seq":73,"turn":"turn_01j00000000000000000000003","type":"item.completed","item":{"id":"toolu_example","status":"completed","kind":"file_change","changes":[{"path":"/tmp/example-project/hello.txt","kind":"update","diff":"@@ -1,1 +1,1 @@\n-hello\n+hello auriga\n"}]}}
+→ {"jsonrpc":"2.0","id":8,"method":"request.respond","params":{"request_id":"req_01j00000000000000000000004","decision":{"kind":"deny"}}}
+← {"jsonrpc":"2.0","id":8,"error":{"code":-32002,"message":"stale request: request req_01j00000000000000000000004 is already answered","data":{"reason":"stale_request"}}}
 ```
 
 ### Reconnect

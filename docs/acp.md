@@ -5,12 +5,11 @@ on stdio: Antigravity (`agy`), Grok Build (`grok`), opencode and Gemini CLI. One
 (`crates/driver-acp`) plus a per-agent quirks table (`agents.rs`). Provider ids are `acp:<agent>`;
 the CLI accepts the short names (`auriga run grok …`).
 
-Recordings: [`fixtures/acp/grok/1.0.70`](../fixtures/acp/grok/1.0.70) and
-[`fixtures/acp/agy/1.4.12`](../fixtures/acp/agy/1.4.12), sanitised (home paths, hostnames,
-signatures, sign-in links and noisy `_x.ai/*` announcements removed). `*.in.jsonl` is what auriga
-sent, `*.out.jsonl` what the agent printed. `AURIGA_ACP_TRACE=<file>` in aurigad's environment
-appends every line in both directions (`>` sent, `<` received), which is how `e2e`/`resume` were
-captured.
+Synthetic fixtures use `*.in.jsonl` for messages auriga sends and `*.out.jsonl` for messages agents
+send back. [`Grok fixtures`](../fixtures/acp/grok/1.0.70) · [`Antigravity fixtures`](../fixtures/acp/agy/1.4.12)
+
+For local debugging, `AURIGA_ACP_TRACE=<file>` in aurigad's environment appends each line of a live
+exchange (`>` sent, `<` received). Keep traces private because they can include prompt and tool data.
 
 The JSON-RPC client is auriga's own (~300 lines, `rpc.rs`), not the `agent-client-protocol` crate:
 that crate's client futures are `!Send` (a `LocalSet` per connection), it types away the vendor
@@ -81,8 +80,8 @@ Decisions → permission outcome:
 | deny | `reject_once` (else `reject_always`); the message is not transmitted (ACP has no field) |
 | deny_and_stop | `{"outcome":"cancelled"}` then `session/cancel` (the spec's way to stop) |
 
-`reject_always` is never chosen for `deny_and_stop`: it records a standing rule and the turn would
-go on. [eng-call]
+`reject_always` records a standing rule and lets the turn continue. `deny_and_stop` cancels the
+turn instead.
 
 Stop reasons: `end_turn`, `max_tokens`, `max_turn_requests` → `completed`; `cancelled` →
 `interrupted`; `refusal` → agy `usage_limit` (agy maps only QUOTA_EXHAUSTED to refusal), others
@@ -98,8 +97,8 @@ not auth/usage → `resume_lost` (the manager starts fresh with a summary and a 
 
 | agent | how | gives |
 | --- | --- | --- |
-| agy | `agy --output-format json -p /usage` (a headless slash command, no model turn; frnk's usage meter does the same) | signed in; `limits` from the Gemini group's buckets (`5h` → `five_hour`, `weekly` → `seven_day`, `used = (1 − remaining_fraction) × 100`). Success shape from frnk's fixture [unverified here: this account fails the eligibility check, recorded as `usage_ineligible.json`]. Plan: agy names the tier only in `session/new`'s `_meta.antigravity.tier` ("Google AI Pro · Trial"), which would create a conversation; not reported. |
-| grok | `grok models` (exits 0 either way; "You are logged in with grok.com." and the model list) | signed in, models. No plan or limits: no CLI command exposes them; frnk and T3 Code read `~/.grok/auth.json` and call the billing API, which auriga must not do. |
+| agy | `agy --output-format json -p /usage` (a headless slash command with no model turn) | Sign-in status and limits from the Gemini group's buckets (`5h` → `five_hour`, `weekly` → `seven_day`, `used = (1 − remaining_fraction) × 100`). The successful response shape is covered by a test fixture. The probe omits plan tier because agy only reports it when creating a session. |
+| grok | `grok models` (exits 0 either way, so the probe checks the output for sign-in status) | Sign-in status and models. The command exposes neither plan nor limits. |
 | opencode, gemini | `initialize` handshake | starts and answers [unverified as a sign-in check] |
 
 The manager keeps a driver's fresh `limits`; otherwise it reports the last ones seen in the log.
@@ -155,8 +154,8 @@ method "opencode-login") and `session/new` verified with no prompt.
 
 ## Not done / open
 
-- agy turns past the eligibility check (tool calls, permissions, cancel, quota stop) are
-  unverified on this machine: the account must be verified in a browser first.
+- agy turns past the eligibility check (tool calls, permissions, cancel, quota stop) remain
+  unverified.
 - Steering is supported only for grok; others answer `turn.steer` with an error.
 - agy question requests (permission requests with `qN` option ids, per T3 Code) are treated as
   plain approvals.

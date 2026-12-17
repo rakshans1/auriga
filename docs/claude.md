@@ -1,9 +1,9 @@
 # The claude driver
 
-How auriga drives `claude` (verified against 2.1.322; recordings in
-[`fixtures/claude/2.1.322`](../fixtures/claude/2.1.322)). The control protocol is what the Claude
-Agent SDK (`@anthropic-ai/claude-agent-sdk` 0.3.337) speaks over the same pipes; it is not a
-documented public surface, so fixtures are pinned per CLI version.
+How auriga drives `claude`, verified against 2.1.322. The Claude Agent SDK
+(`@anthropic-ai/claude-agent-sdk` 0.3.337) uses the same control protocol. The protocol is
+undocumented, so the synthetic fixtures are pinned to a CLI version.
+[`fixtures/claude/2.1.322`](../fixtures/claude/2.1.322)
 
 ## Process
 
