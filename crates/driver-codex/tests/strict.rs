@@ -61,6 +61,7 @@ impl Fixture {
             path: Some(path.display().to_string()),
             history: Some((2, LAST.into())),
             reopen: false,
+            worker: None,
         };
         Self {
             _dir: dir,

@@ -164,7 +164,10 @@ async fn strict_codex_capability_and_import_wire_are_explicit() {
         .unwrap();
     let server = Server::new(mgr, None, dir.path().into());
     let status = server.call("daemon.status", json!(null)).await.unwrap();
-    assert_eq!(status["capabilities"], json!(["codex.strict_resume.v1"]));
+    assert_eq!(
+        status["capabilities"],
+        json!(["codex.strict_resume.v1", "codex.import_barrier.v1"])
+    );
     let identity = json!({"provider":"codex","cwd":dir.path(),"model":"example","account":"default",
         "home":dir.path(),"native_id":"00000000-0000-7000-8000-000000000001","path":dir.path(),
         "expected_turn_count":1,"expected_last_turn_id":"turn-1","input":{"text":"never send"}});
@@ -174,4 +177,46 @@ async fn strict_codex_capability_and_import_wire_are_explicit() {
     }
     let sessions = server.call("session.list", json!({})).await.unwrap();
     assert_eq!(sessions["sessions"], json!([]));
+}
+
+#[tokio::test]
+async fn missing_import_can_be_cancelled_before_delivery_on_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ManagerConfig::new(dir.path().join("data"));
+    cfg.path = Some("/nonexistent".into());
+    cfg.base_env = Some(vec![]);
+    let mgr = SessionManager::start(cfg, vec![]).await.unwrap();
+    let server = Server::new(mgr, None, dir.path().into());
+    let key = json!({"migration_id":"operation-1"});
+    for (method, status) in [
+        ("session.import.status", "missing"),
+        ("session.import.cancel", "cancelled"),
+        ("session.import.status", "cancelled"),
+    ] {
+        assert_eq!(
+            server.call(method, key.clone()).await.unwrap(),
+            json!({"migration_id":"operation-1","status":status})
+        );
+    }
+    for bad in [json!(""), json!("a/b"), json!(null), json!("x".repeat(129))] {
+        assert_eq!(
+            server
+                .call("session.import.cancel", json!({"migration_id":bad}))
+                .await
+                .unwrap_err()
+                .code,
+            code::INVALID_PARAMS
+        );
+    }
+    let delayed = json!({"migration_id":"operation-1","provider":"codex","cwd":dir.path(),"home":dir.path(),
+        "account":"default","model":"example","native_id":"example","path":dir.path(),"expected_turn_count":1,
+        "expected_last_turn_id":"first"});
+    assert_eq!(
+        server
+            .call("session.import", delayed)
+            .await
+            .unwrap_err()
+            .code,
+        code::INVALID_STATE
+    );
 }

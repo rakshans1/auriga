@@ -39,7 +39,11 @@ fn claim(home: &str, id: &str) -> Result<File> {
 
 impl SessionManager {
     /// Verify and attach to existing history without issuing a turn.
-    pub async fn import_session(&self, p: SessionImportParams) -> Result<SessionCreateResult> {
+    pub(super) async fn import_once(
+        &self,
+        p: SessionImportParams,
+        operation: Option<(&str, Arc<File>)>,
+    ) -> Result<SessionCreateResult> {
         if p.expected_turn_count == 0
             || p.expected_last_turn_id.trim().is_empty()
             || p.model.trim().is_empty()
@@ -67,13 +71,18 @@ impl SessionManager {
         info.path = Some(canonical(&p.path, false)?);
         info.expected_turn_count = Some(p.expected_turn_count);
         info.expected_last_turn_id = Some(p.expected_last_turn_id);
-        self.create_strict(info).await
+        self.create_strict(info, operation).await
     }
 
-    pub(super) async fn create_strict(&self, mut info: SessionInfo) -> Result<SessionCreateResult> {
+    pub(super) async fn create_strict(
+        &self,
+        mut info: SessionInfo,
+        operation: Option<(&str, Arc<File>)>,
+    ) -> Result<SessionCreateResult> {
         let inner = &self.inner;
         info.cwd = canonical(&info.cwd, true)?;
-        let (spec, check) = inner.strict_spec(&info, false)?;
+        let (spec, mut check) = inner.strict_spec(&info, false)?;
+        check.worker = operation.as_ref().map(|(_, guard)| guard.clone());
         info.home = Some(check.home.clone());
         let mut lock = None;
         if let Some(id) = &info.native_id {
@@ -118,15 +127,24 @@ impl SessionManager {
         let sess = Arc::new(Sess::new(info.id.clone()));
         let mut slot = sess.live.lock().await;
         sess.rt().owner = Some(lock);
-        let inserted = {
+        let inserted: Result<()> = (|| {
             let mut sessions = inner.sessions_map();
-            inner.store().insert_session(&info).map(|_| {
-                sessions.insert(info.id.clone(), sess.clone());
-            })
-        };
+            let store = inner.store();
+            if let Some((id, _)) = &operation {
+                if !store.commit_import(id, &info)? {
+                    return Err(CoreError::InvalidState(
+                        "migration cancelled before publication".into(),
+                    ));
+                }
+            } else {
+                store.insert_session(&info)?;
+            }
+            sessions.insert(info.id.clone(), sess.clone());
+            Ok(())
+        })();
         if let Err(e) = inserted {
             opened.live.close().await?;
-            return Err(e.into());
+            return Err(e);
         }
         info.live = true;
         inner.emit(
@@ -187,6 +205,7 @@ impl Inner {
                     .expected_turn_count
                     .zip(info.expected_last_turn_id.clone()),
                 reopen,
+                worker: None,
             },
         ))
     }
@@ -208,8 +227,9 @@ impl Inner {
     }
 
     pub(super) async fn reopen_strict(&self, sess: &Sess, info: &SessionInfo) -> Result<Opened> {
-        let (spec, check) = self.strict_spec(info, true)?;
+        let (spec, mut check) = self.strict_spec(info, true)?;
         self.ensure_claim(sess, info)?;
+        check.worker = self.previous_writer(&info.id)?;
         let verified = self
             .driver(&info.provider)?
             .open_strict(spec, check)
@@ -260,6 +280,7 @@ impl Inner {
         }
         self.ensure_claim(sess, &info)?;
         self.detach(sess, None).await?;
+        let _guard = self.previous_writer(&info.id)?;
         self.ensure_claim(sess, &info)?;
         self.transition(&sess.id, SessionState::Ended, None)?;
         sess.rt().owner.take();

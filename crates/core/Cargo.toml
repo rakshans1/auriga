@@ -15,6 +15,7 @@ thiserror.workspace = true
 time.workspace = true
 tokio.workspace = true
 uuid.workspace = true
+rustix = { version = "1", features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

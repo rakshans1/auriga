@@ -15,11 +15,13 @@
 //! file with a thread/resume result, or leave it absent for thread/start. Use an isolated
 //! HOME and CODEX_HOME. An optional `resume` object overrides the result after thread/read.
 //! `FAKE_CODEX_FAIL_UNSUBSCRIBE=1` simulates a failed detach.
+//! `FAKE_CODEX_GATE=<unix socket>` pauses resume and unsubscribe until the test
+//! acknowledges the method name with a byte.
 //! `FAKE_CODEX_LOG=<file>` appends a `{"spawn":…}` line per process and every stdin line.
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
@@ -396,6 +398,13 @@ impl Fake {
         let err =
             |msg: String| out(json!({ "id": id, "error": { "code": -32600, "message": msg } }));
         let thread_id = p["threadId"].as_str().unwrap_or_default().to_owned();
+        if matches!(method, "thread/resume" | "thread/unsubscribe")
+            && let Some(path) = std::env::var_os("FAKE_CODEX_GATE")
+        {
+            let mut gate = std::os::unix::net::UnixStream::connect(path).expect("test gate");
+            gate.write_all(method.as_bytes()).unwrap();
+            gate.read_exact(&mut [0]).expect("test acknowledgement");
+        }
         match method {
             "initialize" => ok(
                 json!({ "userAgent": "auriga/0.167.0 (fake)", "codexHome": codex_home(), "platformFamily": "unix", "platformOs": "macos" }),

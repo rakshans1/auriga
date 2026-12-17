@@ -997,6 +997,53 @@
       ],
       "type": "string"
     },
+    "ImportRef": {
+      "additionalProperties": false,
+      "properties": {
+        "migration_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "migration_id"
+      ],
+      "type": "object"
+    },
+    "ImportResult": {
+      "properties": {
+        "migration_id": {
+          "type": "string"
+        },
+        "session": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ImportStatus"
+        }
+      },
+      "required": [
+        "migration_id",
+        "status"
+      ],
+      "type": "object"
+    },
+    "ImportStatus": {
+      "enum": [
+        "missing",
+        "pending",
+        "cancelled",
+        "failed",
+        "committed"
+      ],
+      "type": "string"
+    },
     "Input": {
       "description": "What the user sends into a turn.",
       "properties": {
@@ -2315,6 +2362,10 @@
           "default": {},
           "type": "object"
         },
+        "migration_id": {
+          "description": "Stable across retries. Also accepted as labels.migration.",
+          "type": "string"
+        },
         "model": {
           "type": "string"
         },
@@ -2849,6 +2900,18 @@
       "result": "SessionCreateResult"
     },
     {
+      "doc": "Read the durable decision for a migration. Missing is not a cancellation.",
+      "method": "session.import.status",
+      "params": "ImportRef",
+      "result": "ImportResult"
+    },
+    {
+      "doc": "Fence a missing or pending import. A committed session must be closed separately.",
+      "method": "session.import.cancel",
+      "params": "ImportRef",
+      "result": "ImportResult"
+    },
+    {
       "doc": "Reopen an ended session. The CLI process starts lazily on the next turn.",
       "method": "session.resume",
       "params": "SessionRef",
@@ -2954,6 +3017,8 @@
     "EventsReadResult",
     "Failure",
     "FailureClass",
+    "ImportRef",
+    "ImportResult",
     "Input",
     "InterruptResult",
     "Item",

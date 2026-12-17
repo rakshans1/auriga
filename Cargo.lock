@@ -89,6 +89,7 @@ dependencies = [
  "async-trait",
  "auriga-protocol",
  "auriga-store",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

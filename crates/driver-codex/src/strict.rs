@@ -210,6 +210,15 @@ async fn handshake(
     spec: &SessionSpec,
     check: &StrictCheck,
 ) -> Result<StrictOpened, Failure> {
+    if let Some(file) = &check.worker {
+        use std::os::unix::fs::FileExt;
+        let pid = server
+            .pid
+            .ok_or_else(|| lost("missing private server PID"))?;
+        file.write_all_at(&pid.to_be_bytes(), 0)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| lost("cannot persist private server PID"))?;
+    }
     let home = server
         .codex_home
         .as_deref()
@@ -346,6 +355,7 @@ mod tests {
             path: None,
             history: None,
             reopen: false,
+            worker: None,
         };
         let path = cwd.join("sessions/2030/01/01/rollout.jsonl");
         let mut result = json!({"cwd":cwd,"model":"example","thread":{"id":"example","status":{"type":"idle"},"cwd":cwd,"path":path}});

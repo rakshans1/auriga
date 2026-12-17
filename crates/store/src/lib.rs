@@ -4,6 +4,10 @@
 //! `events` is the normalised stream exactly as clients receive it: `seq` is per session and
 //! gap-free, `cursor` is the global rowid and strictly increasing.
 
+mod imports;
+
+pub use imports::ImportRecord;
+
 use auriga_protocol::rpc::{Account, SessionListParams};
 use auriga_protocol::*;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -63,6 +67,15 @@ CREATE TABLE IF NOT EXISTS sessions (
     title TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS import_operations (
+    id TEXT PRIMARY KEY NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending', 'cancelled', 'failed', 'committed')),
+    request TEXT,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    session_id TEXT UNIQUE REFERENCES sessions(id) DEFERRABLE INITIALLY DEFERRED,
+    CHECK((status = 'committed') = (session_id IS NOT NULL)),
+    CHECK(request IS NOT NULL OR status = 'cancelled')
 );
 CREATE TABLE IF NOT EXISTS turns (
     id TEXT PRIMARY KEY,
@@ -261,16 +274,23 @@ impl Store {
         limited: Option<&Limited>,
         at: &str,
     ) -> Result<()> {
-        self.conn.execute(
-            "UPDATE sessions SET state = ?2, limited = ?3, updated_at = ?4 WHERE id = ?1",
-            params![
-                id.as_str(),
-                state.as_str(),
-                limited.map(serde_json::to_string).transpose()?,
-                at
-            ],
-        )?;
-        Ok(())
+        let update = || {
+            self.conn.execute(
+                "UPDATE sessions SET state = ?2, limited = ?3, updated_at = ?4 WHERE id = ?1",
+                params![
+                    id.as_str(),
+                    state.as_str(),
+                    limited.map(serde_json::to_string).transpose()?,
+                    at
+                ],
+            )?;
+            Ok(())
+        };
+        if state == SessionState::Ended && self.migration_for_session(id)?.is_some() {
+            self.import_write(update)
+        } else {
+            update()
+        }
     }
 
     pub fn set_native(&self, id: &SessionId, native_id: &str, model: Option<&str>) -> Result<()> {
@@ -741,6 +761,7 @@ fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use auriga_protocol::rpc::ImportStatus;
     use std::collections::BTreeMap;
 
     fn session(id: &str) -> SessionInfo {
@@ -783,6 +804,128 @@ mod tests {
             expected_last_turn_id: Some("turn-3".into()),
             ..session(id)
         }
+    }
+
+    #[test]
+    fn import_cancellation_is_durable_and_never_implies_worker_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let st = Store::open(&path).unwrap();
+        assert_eq!(
+            st.import_record("early").unwrap().status,
+            ImportStatus::Missing
+        );
+        let tombstone = st.cancel_import("early").unwrap();
+        assert_eq!(tombstone.status, ImportStatus::Cancelled);
+        assert!(tombstone.request.is_none());
+        assert!(st.begin_import("pending", "request").unwrap());
+        assert!(!st.begin_import("pending", "different").unwrap());
+        let pending = st.cancel_import("pending").unwrap();
+        assert_eq!(pending.status, ImportStatus::Pending);
+        assert!(pending.cancel_requested);
+        assert_eq!(pending.request.as_deref(), Some("request"));
+        drop(st);
+
+        let st = Store::open(&path).unwrap();
+        assert_eq!(st.import_record("early").unwrap(), tombstone);
+        assert!(!st.begin_import("early", "late").unwrap());
+        assert_eq!(st.import_record("pending").unwrap(), pending);
+        let info = adopted("session");
+        assert!(!st.commit_import("pending", &info).unwrap());
+        assert!(st.get_session(&info.id).unwrap().is_none());
+        let cancelled = st.finish_import("pending").unwrap();
+        assert_eq!(cancelled.status, ImportStatus::Cancelled);
+        assert_eq!(st.finish_import("pending").unwrap(), cancelled);
+        assert!(!st.begin_import("pending", "retry").unwrap());
+    }
+
+    #[test]
+    fn conflicting_session_rolls_back_import_decision_and_restores_sync() {
+        let st = Store::open_in_memory().unwrap();
+        st.insert_session(&adopted("owner")).unwrap();
+        let info = adopted("candidate");
+        assert!(st.begin_import("op", "request").unwrap());
+        assert!(matches!(
+            st.commit_import("op", &info),
+            Err(StoreError::NativeOwned)
+        ));
+        assert_eq!(
+            st.import_record("op").unwrap().status,
+            ImportStatus::Pending
+        );
+        assert!(st.get_session(&info.id).unwrap().is_none());
+        let sync: i64 = st
+            .conn
+            .pragma_query_value(None, "synchronous", |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync, 1); // NORMAL
+        let failed = st.finish_import("op").unwrap();
+        assert_eq!(failed.status, ImportStatus::Failed);
+        assert_eq!(st.cancel_import("op").unwrap(), failed);
+        assert!(!st.commit_import("op", &info).unwrap());
+    }
+
+    #[test]
+    fn committed_import_survives_restart_and_cannot_be_cancelled_or_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let st = Store::open(&path).unwrap();
+        let info = adopted("session");
+        assert!(!st.commit_import("op", &info).unwrap());
+        assert!(st.begin_import("op", "request").unwrap());
+        assert!(st.commit_import("op", &info).unwrap());
+        drop(st);
+
+        let st = Store::open(&path).unwrap();
+        let committed = st.import_record("op").unwrap();
+        assert_eq!(committed.status, ImportStatus::Committed);
+        assert_eq!(committed.session.as_ref(), Some(&info.id));
+        assert_eq!(
+            st.migration_for_session(&info.id).unwrap().as_deref(),
+            Some("op")
+        );
+        assert!(
+            st.migration_for_session(&"unrelated".into())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(st.get_session(&info.id).unwrap().unwrap(), info);
+        assert_eq!(st.cancel_import("op").unwrap(), committed);
+        assert_eq!(st.finish_import("op").unwrap(), committed);
+        assert!(!st.begin_import("op", "retry").unwrap());
+        assert!(!st.commit_import("op", &info).unwrap());
+    }
+
+    #[test]
+    fn racing_cancel_and_commit_agree_on_a_single_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.db");
+        let writer = Store::open(&path).unwrap();
+        let canceller = Store::open(&path).unwrap();
+        assert!(writer.begin_import("op", "request").unwrap());
+        let info = adopted("session");
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let gate = &barrier;
+            let cancel = scope.spawn(move || {
+                gate.wait();
+                canceller.cancel_import("op").unwrap()
+            });
+            barrier.wait();
+            let committed = writer.commit_import("op", &info).unwrap();
+            let result = cancel.join().unwrap();
+            assert_eq!(writer.import_record("op").unwrap(), result);
+            assert_eq!(writer.get_session(&info.id).unwrap().is_some(), committed);
+            if committed {
+                assert_eq!(result.status, ImportStatus::Committed);
+                assert_eq!(result.session, Some(info.id));
+                assert!(!result.cancel_requested);
+            } else {
+                assert_eq!(result.status, ImportStatus::Pending);
+                assert!(result.cancel_requested);
+                assert!(result.session.is_none());
+            }
+        });
     }
 
     #[test]

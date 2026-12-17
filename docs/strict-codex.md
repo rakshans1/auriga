@@ -27,12 +27,12 @@ per line. This example is formatted for readability.
     "effort": "high",
     "expected_turn_count": 2,
     "expected_last_turn_id": "turn-2",
-    "labels": { "operation": "example-handoff" }
+    "migration_id": "example-handoff"
   }
 }
 ```
 
-Only `effort`, `labels` and `policy` are optional. Import rejects `input` and
+The optional fields are `migration_id`, `effort`, `labels` and `policy`. Import rejects `input` and
 environment overrides. Account identity here means the registered Auriga
 account and its canonical Codex configuration directory. For `default`, strict
 opens use the daemon's `CODEX_HOME` or `$HOME/.codex`. A named account uses its
@@ -49,10 +49,48 @@ unavailable history, stale identity and active threads fail closed.
 Success returns `result.session` with `strict_resume: true`, the verified
 binding, `live: true`, state `idle` and zero Auriga turns. No prompt is sent.
 History remains in the referenced Codex rollout. Send new input once with
-`turn.start`. On a lost acknowledgement, look up the unique operation label
-using `session.list` and check the full binding. An empty result cannot rule out
-an in-flight import. Keep the original writer stopped while the result is
-uncertain. Labels provide lookup only, without request deduplication.
+`turn.start`.
+
+## Recovering an uncertain import
+
+Before migrating, require `codex.import_barrier.v1` in addition to
+`codex.strict_resume.v1`. Pin the daemon's data directory and preserve the
+database and its `imports/` directory together. Give each handoff a new
+`migration_id` and persist it before dispatch. Use 1–128 ASCII letters, digits,
+dots, underscores or hyphens. A UUID works. The alias `labels.migration` must
+match when both are supplied. The session carries this label.
+
+Retry only with the same ID and equivalent typed parameters, including policy,
+paths and labels. A committed retry returns the original session in its current
+state, even after close or restart. A changed request, concurrent duplicate or
+terminal rejection returns an error. Read the decision after any uncertain
+response. Unkeyed imports retain their old behavior without recovery guarantees.
+
+Both methods take the same parameters and return a decision for that ID.
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"session.import.status","params":{"migration_id":"example-handoff"}}
+{"jsonrpc":"2.0","id":3,"method":"session.import.cancel","params":{"migration_id":"example-handoff"}}
+```
+
+| Result status | What to do |
+| --- | --- |
+| `missing` | The request may still arrive. Cancel before rollback. |
+| `pending` | Keep other writers stopped. Retry status or cancel after the worker finishes. |
+| `cancelled` or `failed` | This ID cannot publish a session. Late deliveries are permanently rejected. |
+| `committed` | Verify the returned `session`. To roll back, close that session and confirm `ended` and `live: false`. |
+
+Cancellation of a missing ID permanently reserves it. During verification a
+cancel request and publication compete in SQLite. If cancellation wins, the
+worker cannot publish. The result stays pending through teardown. If publication
+wins, cancellation returns the committed binding. Closing it is idempotent.
+A label search, timeout or RPC error cannot establish safe rollback.
+
+After a crash the next status or cancellation check can settle an abandoned
+operation once its lock is free and the recorded private server PID has exited.
+PID reuse or an unverifiable process can delay recovery. Keep the fence on any
+uncertain result. Decisions cover only the specified ID in this store. They
+cannot account for other migrations, older daemons or standalone writers.
 
 ## Lifetime and release
 

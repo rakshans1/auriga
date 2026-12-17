@@ -166,10 +166,16 @@ impl Server {
                 ok(m.accounts(p.provider.as_ref())?)
             }
             "accounts.add" => ok(m.add_account(params(p)?)?),
+            "session.import.status" => ok(m.import_status(&params::<ImportRef>(p)?.migration_id)?),
+            "session.import.cancel" => ok(m.cancel_import(&params::<ImportRef>(p)?.migration_id)?),
+            "session.import" if p.get("migration_id").is_some_and(Value::is_null) => {
+                Err(RpcError::invalid_params("migration_id cannot be null"))
+            }
             "session.import" => ok(m.import_session(params(p)?).await?),
             "session.create" => {
                 // Never silently discard source identity and start an unrelated thread.
                 if [
+                    "migration_id",
                     "native_id",
                     "path",
                     "expected_turn_count",
@@ -212,7 +218,10 @@ impl Server {
             "stop_all" => ok(m.stop_all().await),
             "daemon.status" => ok(DaemonStatus {
                 capabilities: if m.supports_strict_codex() {
-                    vec!["codex.strict_resume.v1".into()]
+                    vec![
+                        "codex.strict_resume.v1".into(),
+                        "codex.import_barrier.v1".into(),
+                    ]
                 } else {
                     vec![]
                 },

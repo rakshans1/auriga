@@ -49,6 +49,8 @@ pub struct StrictCheck {
     /// Exact source history on import, required prefix on subsequent opens.
     pub history: Option<(u64, String)>,
     pub reopen: bool,
+    /// For keyed imports, record the private server PID before accessing a thread.
+    pub worker: Option<std::sync::Arc<std::fs::File>>,
 }
 
 pub struct StrictOpened {

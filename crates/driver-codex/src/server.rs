@@ -73,6 +73,7 @@ pub(crate) struct Server {
     pub version: Option<String>,
     /// Effective account home from the server handshake, verified before strict opens.
     pub codex_home: Option<String>,
+    pub pid: Option<u32>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -103,6 +104,7 @@ impl Server {
                 };
                 Failure::new(class, format!("could not start {}: {e}", bin.display()))
             })?;
+        let pid = child.id();
         let mut stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let mut stderr_pipe = child.stderr.take().expect("piped stderr");
@@ -205,6 +207,7 @@ impl Server {
             stderr,
             version: None,
             codex_home: None,
+            pid,
         };
         let init = server.call(
             "initialize",

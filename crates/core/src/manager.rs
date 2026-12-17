@@ -5,6 +5,7 @@
 //! `Sess.live` is an async mutex around the running [`Live`]. Lock order when both are
 //! needed: take what you need from `rt`, drop it, then lock `live`.
 
+mod imports;
 mod strict;
 use crate::clock;
 use crate::driver::{Driver, DriverEvent, Live, ProbeSpec, SessionSpec};
@@ -298,7 +299,7 @@ impl SessionManager {
         let input = p.input.take();
         let info = self.new_session(p)?;
         if info.strict_resume {
-            let mut result = self.create_strict(info).await?;
+            let mut result = self.create_strict(info, None).await?;
             if let Some(input) = input {
                 result.turn = Some(self.start_turn(&result.session.id, input).await?.turn);
                 result.session = inner.info(&result.session.id)?;

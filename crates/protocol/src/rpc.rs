@@ -197,6 +197,18 @@ pub const METHODS: &[(&str, &str, &str, &str)] = &[
         "Verify and adopt an idle Codex thread without sending a turn.",
     ),
     (
+        "session.import.status",
+        "ImportRef",
+        "ImportResult",
+        "Read the durable decision for a migration. Missing is not a cancellation.",
+    ),
+    (
+        "session.import.cancel",
+        "ImportRef",
+        "ImportResult",
+        "Fence a missing or pending import. A committed session must be closed separately.",
+    ),
+    (
         "session.resume",
         "SessionRef",
         "SessionInfo",
@@ -396,6 +408,10 @@ pub struct SessionCreateParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SessionImportParams {
+    /// Stable across retries. Also accepted as labels.migration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub migration_id: Option<String>,
     pub provider: ProviderId,
     pub account: AccountId,
     pub home: String,
@@ -411,6 +427,30 @@ pub struct SessionImportParams {
     pub policy: Policy,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportRef {
+    pub migration_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportStatus {
+    Missing,
+    Pending,
+    Cancelled,
+    Failed,
+    Committed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImportResult {
+    pub migration_id: String,
+    pub status: ImportStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<SessionInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
