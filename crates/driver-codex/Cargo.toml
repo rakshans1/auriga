@@ -9,6 +9,7 @@ license.workspace = true
 auriga-core.workspace = true
 auriga-protocol.workspace = true
 async-trait.workspace = true
+sha2 = "0.10"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

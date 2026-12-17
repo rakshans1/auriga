@@ -221,6 +221,12 @@ pub const METHODS: &[(&str, &str, &str, &str)] = &[
         "Sessions, newest first, filtered by provider, state or labels.",
     ),
     (
+        "session.verify",
+        "SessionRef",
+        "SessionDetail",
+        "Reopen a quiescent strict Codex binding and verify history without sending input.",
+    ),
+    (
         "session.get",
         "SessionRef",
         "SessionDetail",

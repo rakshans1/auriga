@@ -15,7 +15,8 @@
 //! file with a thread/resume result, or leave it absent for thread/start. Use an isolated
 //! HOME and CODEX_HOME. An optional `resume` object overrides the result after thread/read.
 //! `FAKE_CODEX_READ_ONLY=1` reports read-only permissions on a fresh persisted thread
-//! and appends matching turn contexts to the synthetic rollout.
+//! and appends matching turn contexts. Persisted turns include task markers and messages.
+//! `FAKE_CODEX_CORRUPT_REPLY=1` saves a different reply than it streamed.
 //! `FAKE_CODEX_FAIL_UNSUBSCRIBE=1` simulates a failed detach.
 //! `FAKE_CODEX_GATE=<unix socket>` pauses resume and unsubscribe until the test
 //! acknowledges the method name with a byte.
@@ -61,15 +62,7 @@ fn read_fixture(path: &Path) -> Option<Value> {
 }
 
 // Only write to a matching synthetic session under the test's isolated Codex home.
-fn append_context(state: &Value, turn: &str) {
-    if std::env::var("FAKE_CODEX_READ_ONLY").as_deref() != Ok("1")
-        || state["sandbox"]["type"] != "readOnly"
-        || state["sandbox"]["networkAccess"] != false
-        || state["approvalPolicy"] != "on-request"
-        || state["approvalsReviewer"] != "user"
-    {
-        return;
-    }
+fn append_rollout(state: &Value, turn: &str, input: &str, reply: &str) {
     let thread = &state["thread"];
     let path = Path::new(thread["path"].as_str().expect("synthetic rollout"));
     assert!(path.starts_with(codex_home().join("sessions")));
@@ -90,12 +83,33 @@ fn append_context(state: &Value, turn: &str) {
     assert_eq!(meta["payload"]["id"], thread["id"]);
     assert_eq!(meta["payload"]["cwd"], thread["cwd"]);
 
-    let context = json!({"type":"turn_context","payload":{
-        "turn_id":turn,"cwd":thread["cwd"],"model":state["model"],"effort":state["reasoningEffort"],
-        "approval_policy":"on-request","approvals_reviewer":"user",
-        "sandbox_policy":{"type":"read-only","network_access":false}
-    }});
-    writeln!(output, "{context}").unwrap();
+    let event = |payload: Value| json!({"type":"event_msg", "payload":payload});
+    writeln!(
+        output,
+        "{}",
+        event(json!({"type":"task_started","turn_id":turn}))
+    )
+    .unwrap();
+    if std::env::var("FAKE_CODEX_READ_ONLY").as_deref() == Ok("1")
+        && state["sandbox"]["type"] == "readOnly"
+        && state["sandbox"]["networkAccess"] == false
+        && state["approvalPolicy"] == "on-request"
+        && state["approvalsReviewer"] == "user"
+    {
+        let context = json!({"type":"turn_context","payload":{
+            "turn_id":turn,"cwd":thread["cwd"],"model":state["model"],"effort":state["reasoningEffort"],
+            "approval_policy":"on-request","approvals_reviewer":"user",
+            "sandbox_policy":{"type":"read-only","network_access":false}
+        }});
+        writeln!(output, "{context}").unwrap();
+    }
+    for payload in [
+        json!({"type":"user_message","message":input}),
+        json!({"type":"agent_message","message":reply}),
+        json!({"type":"task_complete","turn_id":turn,"last_agent_message":reply}),
+    ] {
+        writeln!(output, "{}", event(payload)).unwrap();
+    }
 }
 
 struct Fake {
@@ -259,13 +273,18 @@ impl Fake {
                 && state["thread"]["id"] == thread
                 && let Some(turns) = state["thread"]["turns"].as_array_mut()
             {
+                let reply = if std::env::var("FAKE_CODEX_CORRUPT_REPLY").as_deref() == Ok("1") {
+                    "substituted response"
+                } else {
+                    &t.reply
+                };
                 turns.push(json!({
                     "id":turn, "status":status, "itemsView":"full", "items":[
                         {"type":"userMessage","content":[{"type":"text","text":t.input}]},
-                        {"type":"agentMessage","text":t.reply}
+                        {"type":"agentMessage","text":reply}
                     ]
                 }));
-                append_context(&state, turn);
+                append_rollout(&state, turn, &t.input, reply);
                 std::fs::write(path, state.to_string()).expect("write synthetic thread");
             }
             t.tokens += 100;

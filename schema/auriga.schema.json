@@ -1004,6 +1004,38 @@
       ],
       "type": "string"
     },
+    "HistoryCommitment": {
+      "description": "Last verified native history. Pending means a send may have reached Codex\nand no subsequent send is safe until this writer confirms completion.",
+      "properties": {
+        "pending": {
+          "type": "boolean"
+        },
+        "rollout_bytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rollout_sha256": {
+          "type": "string"
+        },
+        "sha256": {
+          "type": "string"
+        },
+        "turn_count": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "turn_count",
+        "sha256",
+        "rollout_bytes",
+        "rollout_sha256",
+        "pending"
+      ],
+      "type": "object"
+    },
     "ImportRef": {
       "additionalProperties": false,
       "properties": {
@@ -2451,6 +2483,16 @@
             "null"
           ]
         },
+        "history_commitment": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HistoryCommitment"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "home": {
           "type": [
             "string",
@@ -2945,6 +2987,12 @@
       "method": "session.list",
       "params": "SessionListParams",
       "result": "SessionListResult"
+    },
+    {
+      "doc": "Reopen a quiescent strict Codex binding and verify history without sending input.",
+      "method": "session.verify",
+      "params": "SessionRef",
+      "result": "SessionDetail"
     },
     {
       "doc": "One session with its pending requests.",

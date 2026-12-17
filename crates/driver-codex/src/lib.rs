@@ -7,6 +7,7 @@
 //! (`item/commandExecution/requestApproval`, `item/fileChange/requestApproval`, …) that auriga
 //! answers. Shapes verified against codex-cli 0.167.0; recordings in `fixtures/codex/<version>/`.
 
+mod history;
 pub mod mapper;
 mod server;
 mod source_policy;
@@ -353,10 +354,13 @@ fn attach(
     thread: String,
     model: Option<String>,
     route_rx: mpsc::UnboundedReceiver<Incoming>,
-    check: Option<&auriga_core::StrictCheck>,
+    binding: Option<strict::Binding>,
 ) -> Opened {
     let mut overrides = turn_overrides(spec);
-    if check.is_some_and(|c| c.source_policy.is_some()) {
+    if binding
+        .as_ref()
+        .is_some_and(|b| b.check.source_policy.is_some())
+    {
         strict::read_only_params(&mut overrides, true);
     }
     let mut m = Mapper::new(&spec.cwd, spec.policy.allow_dirs.clone());
@@ -374,10 +378,11 @@ fn attach(
         server.clone(),
         mapper.clone(),
         pending.clone(),
+        binding.as_ref().map(|b| b.observed.clone()),
     ));
     Opened {
         live: Box::new(CodexLive {
-            exclusive: check.is_some(),
+            binding,
             server,
             thread,
             overrides,
@@ -395,12 +400,19 @@ async fn route(
     server: Arc<Server>,
     mapper: Arc<Mutex<Mapper>>,
     pending: Arc<Mutex<HashMap<String, (Value, Pending)>>>,
+    observed: Option<Arc<Mutex<history::Observed>>>,
 ) {
     // Holding the server here would keep it alive after close; the Live owns it.
     let server = Arc::downgrade(&server);
     while let Some(inc) = rx.recv().await {
         let events = match inc {
             Incoming::Notification(method, params) => {
+                if let Some(observed) = &observed {
+                    observed
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .notification(&method, &params);
+                }
                 if method == "serverRequest/resolved"
                     && let Some(id) = params.get("requestId")
                 {
@@ -467,7 +479,7 @@ async fn route(
 }
 
 struct CodexLive {
-    exclusive: bool,
+    binding: Option<strict::Binding>,
     server: Arc<Server>,
     thread: String,
     overrides: Value,
@@ -506,11 +518,48 @@ impl CodexLive {
 
 #[async_trait]
 impl Live for CodexLive {
+    async fn verify_history(&mut self, previous: &HistoryCommitment) -> Result<(), Failure> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| strict::lost("not a strict Codex thread"))?;
+        binding
+            .verify(&self.server, previous, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn history_checkpoint(
+        &mut self,
+        previous: &HistoryCommitment,
+    ) -> Result<HistoryCommitment, Failure> {
+        let binding = self
+            .binding
+            .as_ref()
+            .ok_or_else(|| strict::lost("not a strict Codex thread"))?;
+        let turn = std::mem::take(&mut *binding.observed.lock().unwrap_or_else(|e| e.into_inner()));
+        binding.verify(&self.server, previous, Some(turn)).await
+    }
+
     async fn start(&mut self, input: &Input) -> Result<(), Failure> {
         let mut params = self.overrides.clone();
         params["threadId"] = json!(self.thread);
         params["input"] = text_input(&input.text);
+        if let Some(binding) = &self.binding {
+            binding
+                .observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .input(&input.text);
+        }
         let r = self.server.call("turn/start", params).await?;
+        if let Some(binding) = &self.binding {
+            binding
+                .observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .started(strict::reported(&r["turn"]["id"])?);
+        }
         if let Some(id) = r.pointer("/turn/id").and_then(Value::as_str) {
             self.mapper
                 .lock()
@@ -529,8 +578,15 @@ impl Live for CodexLive {
                 "turn/steer",
                 json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(&input.text) }),
             )
-            .await
-            .map(|_| ())
+            .await?;
+        if let Some(binding) = &self.binding {
+            binding
+                .observed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .input(&input.text);
+        }
+        Ok(())
     }
 
     async fn interrupt(&mut self) -> Result<(), Failure> {
@@ -564,7 +620,7 @@ impl Live for CodexLive {
                 .request("thread/unsubscribe", json!({ "threadId": self.thread })),
         )
         .await;
-        if self.exclusive {
+        if self.binding.is_some() {
             self.server.stop_exclusive().await?;
             if !matches!(interrupted, Ok(Ok(())))
                 || !matches!(unsubscribed, Ok(Ok(Ok(ref r))) if r["status"] == "unsubscribed")

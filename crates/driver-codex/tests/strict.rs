@@ -57,6 +57,7 @@ impl Fixture {
             .into(),
         };
         let check = StrictCheck {
+            commitment: None,
             source_policy: None,
             home: home.display().to_string(),
             path: Some(path.display().to_string()),
@@ -160,9 +161,18 @@ async fn import_checks_all_pages_and_reopens_the_original_history_after_a_turn()
     })
     .await
     .unwrap();
+    let updated = adopted
+        .opened
+        .live
+        .history_checkpoint(&adopted.commitment)
+        .await
+        .unwrap();
+    assert_eq!(updated.turn_count, 3);
+    assert_ne!(updated.sha256, adopted.commitment.sha256);
+    f.check.commitment = Some(updated);
     adopted.opened.live.close().await.unwrap();
     assert_eq!(f.calls("thread/unsubscribe")[0]["threadId"], THREAD);
-    // The original count + last ID anchor the prefix on reopen, not the new turn.
+    // The import anchor stays fixed while the commitment covers all three turns.
     f.check.reopen = true;
     let reopened = f.open().await.unwrap();
     reopened.opened.live.close().await.unwrap();
@@ -229,6 +239,11 @@ async fn resumed_metadata_must_still_match_after_a_verified_read() {
         ("/thread/status/type", json!("active")),
         ("/thread/turns/1/id", json!("replaced")),
         ("/thread/turns/0/id", json!("different-first")),
+        (
+            "/thread/turns/0/items/0/content/0/text",
+            json!("different prompt"),
+        ),
+        ("/thread/turns/1/items/1/text", json!("different reply")),
         ("/model", json!("other")),
         ("/reasoningEffort", json!("low")),
         ("/cwd", json!("/wrong")),
@@ -279,6 +294,7 @@ async fn explicit_fresh_strict_start_returns_a_pinned_path_without_a_prompt() {
     started.opened.live.close().await.unwrap();
     f.check.reopen = true;
     f.check.path = Some(started.path);
+    f.check.commitment = Some(started.commitment);
     // A missing native ID must not convert a reopen into another fresh start.
     assert!(f.open().await.is_err());
     f.spec.resume = Some(started.native_id);

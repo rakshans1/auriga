@@ -197,6 +197,13 @@ impl Server {
             }
             "session.resume" => ok(m.resume_session(&params::<SessionRef>(p)?.session)?),
             "session.list" => ok(m.list_sessions(&params_or_default(p)?)?),
+            "session.verify" => {
+                let session = m.verify_session(&params::<SessionRef>(p)?.session).await?;
+                ok(SessionDetail {
+                    session,
+                    pending: vec![],
+                })
+            }
             "session.get" => ok(m.get_session(&params::<SessionRef>(p)?.session)?),
             "session.close" => ok(m.close_session(&params::<SessionRef>(p)?.session).await?),
             "session.fork" => Err(RpcError::not_implemented(
@@ -226,6 +233,7 @@ impl Server {
                     vec![
                         "codex.strict_resume.v1".into(),
                         "codex.import_barrier.v1".into(),
+                        "codex.history_commitment.v1".into(),
                         "codex.read_only_adoption.v1".into(),
                     ]
                 } else {

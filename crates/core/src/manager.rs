@@ -262,6 +262,7 @@ impl SessionManager {
         }
         let now = clock::now();
         Ok(SessionInfo {
+            history_commitment: None,
             source_policy: p.source_policy,
             strict_resume: p.strict_resume,
             home: p.home,
@@ -316,7 +317,9 @@ impl SessionManager {
         inner.emit(
             &info.id,
             None,
-            EventBody::SessionCreated { info: info.clone() },
+            EventBody::SessionCreated {
+                info: Box::new(info.clone()),
+            },
         );
         let turn = match input {
             Some(input) => Some(self.start_turn(&info.id, input).await?.turn),
@@ -641,6 +644,13 @@ impl Inner {
                 "session {id} is ended; call session.resume first"
             )));
         }
+        // Strict sessions never queue, steer into, or replay an uncertain send.
+        if info.strict_resume {
+            if sess.rt().current.is_some() {
+                return Err(CoreError::InvalidState("strict turn already active".into()));
+            }
+            strict::clean(&info)?;
+        }
         // Only strict close serializes with turn admission.
         if !info.strict_resume {
             drop(gate);
@@ -719,7 +729,18 @@ impl Inner {
         let res = {
             let mut live = sess.live.lock().await;
             match live.as_mut() {
-                Some(l) => l.start(&Input::text(text)).await,
+                Some(l) => {
+                    let strict = sess.rt().owner.is_some();
+                    let ready = if strict {
+                        self.begin_history(&id, l.as_mut()).await
+                    } else {
+                        Ok(())
+                    };
+                    match ready {
+                        Ok(()) => l.start(&Input::text(text)).await,
+                        Err(e) => Err(Failure::new(FailureClass::ResumeLost, e.to_string())),
+                    }
+                }
                 None => Err(Failure::new(
                     FailureClass::Crashed,
                     "the CLI process exited before the turn started",
@@ -1121,6 +1142,23 @@ impl Inner {
                     } else {
                         (status, failure)
                     };
+                    let strict = sess.rt().owner.is_some();
+                    if strict
+                        && status == TurnStatus::Completed
+                        && let Err(e) = self.complete_history(sess, generation, &turn).await
+                    {
+                        self.finish_turn(
+                            sess,
+                            &turn,
+                            TurnStatus::Failed,
+                            Some(Failure::new(
+                                FailureClass::ResumeLost,
+                                format!("strict completion unverified: {e}"),
+                            )),
+                            usage,
+                        );
+                        return;
+                    }
                     self.finish_turn(sess, &turn, status, failure, usage);
                 }
             }
@@ -1240,11 +1278,22 @@ impl Inner {
             )));
         }
         let sess = self.sess(&stored.session)?;
+        let strict = sess.rt().owner.is_some();
+        if strict {
+            let info = self.info(&stored.session)?;
+            self.verify_live_binding(&info)?;
+            if !info.history_commitment.is_some_and(|h| h.pending) {
+                return Err(CoreError::StaleRequest(
+                    "no strict turn awaiting approval".into(),
+                ));
+            }
+        }
         {
             // Claim the request atomically: only the first answer to the current one lands.
             let mut rt = sess.rt();
             let current = rt.generation == stored.generation
-                && rt.pending.get(&stored.native_key) == Some(rid);
+                && rt.pending.get(&stored.native_key) == Some(rid)
+                && (!strict || (rt.is_live && rt.current.is_some() && rt.current == stored.turn));
             if !current {
                 return Err(CoreError::StaleRequest(format!(
                     "request {rid} is no longer pending"
@@ -1269,7 +1318,13 @@ impl Inner {
         let res = {
             let mut live = sess.live.lock().await;
             match live.as_mut() {
-                Some(l) => l.respond(&stored.native_key, &decision).await,
+                Some(l) if sess.rt().generation == stored.generation => {
+                    l.respond(&stored.native_key, &decision).await
+                }
+                Some(_) => Err(Failure::new(
+                    FailureClass::ResumeLost,
+                    "approval writer changed",
+                )),
                 None => Err(Failure::new(
                     FailureClass::Crashed,
                     "the CLI process is gone",
@@ -1548,7 +1603,11 @@ impl Inner {
                 None,
                 NoticeLevel::Warning,
                 "daemon_restarted",
-                "aurigad restarted; the running turn was stopped. The session resumes on the next turn.".into(),
+                if self.info(&id)?.strict_resume {
+                    "Daemon restarted during a strict turn. Check history evidence before continuing. No input was retried."
+                } else {
+                    "aurigad restarted; the running turn was stopped. The session resumes on the next turn."
+                }.into(),
             );
             self.set_state(&id, SessionState::Idle, None);
         }

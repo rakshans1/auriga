@@ -1,17 +1,17 @@
 //! Strict Codex opens use a private process. Neither a pooled server's environment nor
 //! its loaded threads can override the expected account. Failed handshakes are torn down
 //! before returning, including failures after a successful thread/resume.
+use super::history::{History, Observed, history, rollout};
 use super::{CodexDriver, Incoming, Server, attach, thread_params};
 use auriga_core::{SessionSpec, StrictCheck, StrictOpened};
-use auriga_protocol::{Failure, FailureClass};
+use auriga_protocol::{Failure, FailureClass, HistoryCommitment};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-fn lost(reason: &str) -> Failure {
+pub(super) fn lost(reason: &str) -> Failure {
     Failure::new(FailureClass::ResumeLost, reason)
 }
 
@@ -23,7 +23,7 @@ fn canonical(path: &Path) -> Result<PathBuf, Failure> {
         .map_err(|_| lost("missing Codex identity path"))
 }
 
-fn reported(v: &Value) -> Result<&str, Failure> {
+pub(super) fn reported(v: &Value) -> Result<&str, Failure> {
     v.as_str()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| lost("incomplete Codex thread identity"))
@@ -114,97 +114,6 @@ fn identity(
     Ok(path)
 }
 
-#[derive(Default)]
-struct History {
-    ids: Vec<String>,
-    seen: HashSet<String>,
-}
-
-impl History {
-    fn extend(&mut self, turns: &Value, check: &StrictCheck) -> Result<(), Failure> {
-        for turn in turns
-            .as_array()
-            .ok_or_else(|| lost("missing Codex turns"))?
-        {
-            let id = reported(&turn["id"])?;
-            let source = check
-                .history
-                .as_ref()
-                .is_some_and(|(n, _)| (self.ids.len() as u64) < *n);
-            let status = turn["status"].as_str();
-            if !self.seen.insert(id.to_owned())
-                || !matches!(status, Some("completed" | "interrupted" | "failed"))
-                || (source && status != Some("completed"))
-                || turn.get("itemsView").is_some_and(|v| v != "full")
-            {
-                return Err(lost("duplicate, incomplete or active Codex turn"));
-            }
-            let items = turn["items"]
-                .as_array()
-                .ok_or_else(|| lost("missing Codex turn items"))?;
-            if source
-                && !(items.iter().any(|i| i["type"] == "userMessage")
-                    && items.iter().any(|i| i["type"] == "agentMessage"))
-            {
-                return Err(lost("incomplete Codex conversation"));
-            }
-            self.ids.push(id.to_owned());
-        }
-        Ok(())
-    }
-
-    fn verify(self, check: &StrictCheck) -> Result<Vec<String>, Failure> {
-        if let Some((count, last)) = &check.history {
-            let count = usize::try_from(*count).map_err(|_| lost("invalid Codex turn count"))?;
-            if count == 0
-                || self.ids.get(count - 1) != Some(last)
-                || (!check.reopen && self.ids.len() != count)
-            {
-                return Err(lost("Codex source turn count or last turn ID mismatch"));
-            }
-        }
-        Ok(self.ids)
-    }
-}
-
-/// Only turn IDs escape validation. The persisted transcript stays with Codex.
-async fn history(
-    server: &Server,
-    result: &Value,
-    check: &StrictCheck,
-) -> Result<Vec<String>, Failure> {
-    let thread = &result["thread"];
-    let mut history = History::default();
-    match thread.get("historyMode") {
-        mode if mode.is_none_or(|m| m == "legacy") => {
-            if !result["nextCursor"].is_null() || !thread["nextCursor"].is_null() {
-                return Err(lost("truncated Codex history"));
-            }
-            history.extend(&thread["turns"], check)?;
-        }
-        Some(mode) if mode == "paginated" => {
-            let mut params = json!({"threadId":thread["id"], "itemsView":"full", "sortDirection":"asc", "limit":100});
-            let mut cursors = HashSet::new();
-            loop {
-                let page = server.call("thread/turns/list", params.clone()).await?;
-                history.extend(&page["data"], check)?;
-                if page["nextCursor"].is_null() {
-                    break;
-                }
-                let cursor = reported(&page["nextCursor"])?;
-                if !cursors.insert(cursor.to_owned())
-                    || page["data"].as_array().is_none_or(Vec::is_empty)
-                {
-                    return Err(lost("invalid Codex history cursor"));
-                }
-                params["cursor"] = json!(cursor);
-            }
-        }
-        _ => return Err(lost("unsupported Codex history mode")),
-    }
-    history.verify(check)
-}
-
 // Apply the same profile to the initial handshake and every subsequent
 // turn. The ordinary Ask mapping would grant workspace writes.
 pub(super) fn read_only_params(p: &mut Value, turn: bool) {
@@ -274,7 +183,12 @@ async fn handshake(
         }
         read_only_params(&mut params, false);
     }
-    let (result, path) = if let Some(id) = &spec.resume {
+    if check.reopen != check.commitment.is_some()
+        || check.commitment.as_ref().is_some_and(|c| c.pending)
+    {
+        return Err(lost("missing or pending Codex history checkpoint"));
+    }
+    let (result, path, commitment) = if let Some(id) = &spec.resume {
         if check.path.is_none() || (!check.reopen && check.history.is_none()) {
             return Err(lost("missing source identity for Codex import"));
         }
@@ -284,6 +198,14 @@ async fn handshake(
         let source = identity(spec, check, &read, false)?;
         let before = history(server, &read, check).await?;
         drop(read);
+        if let Some(expected) = &check.commitment {
+            before.verify_commitment(expected)?;
+        }
+        let bytes = rollout(&source, check.commitment.as_ref(), false, id, None).await?;
+        let commitment = check
+            .commitment
+            .clone()
+            .unwrap_or_else(|| before.commitment(bytes));
         // thread/read omits permissions. The latest persisted context is
         // independent evidence from before any resume override was applied.
         if check.source_policy.is_some()
@@ -297,10 +219,11 @@ async fn handshake(
         params["excludeTurns"] = json!(false);
         let result = server.call("thread/resume", params).await?;
         let path = identity(spec, check, &result, true)?;
-        if history(server, &result, check).await? != before {
-            return Err(lost("Codex history changed during resume"));
-        }
-        (result, path)
+        history(server, &result, check)
+            .await?
+            .verify_commitment(&commitment)?;
+        rollout(&path, Some(&commitment), false, id, None).await?;
+        (result, path, commitment)
     } else {
         if check.reopen || check.path.is_some() || check.history.is_some() {
             return Err(lost("cannot reopen Codex without its native ID"));
@@ -310,7 +233,14 @@ async fn handshake(
         }
         let result = server.call("thread/start", params).await?;
         let path = identity(spec, check, &result, true)?;
-        (result, path)
+        let fresh = history(server, &result, check).await?;
+        if fresh.last().is_some() {
+            return Err(lost("fresh Codex thread returned existing messages"));
+        }
+        let commitment = fresh.commitment(
+            rollout(&path, None, true, reported(&result["thread"]["id"])?, None).await?,
+        );
+        (result, path, commitment)
     };
     if check.source_policy.is_some() {
         verify_effective(&result)?;
@@ -332,14 +262,29 @@ async fn handshake(
             _ => return Err(lost("unexpected activity while adopting Codex thread")),
         }
     }
+    let mut bound_spec = spec.clone();
+    bound_spec.env.clear();
+    bound_spec.resume = Some(native_id.clone());
+    let bound = Binding {
+        spec: bound_spec,
+        check: StrictCheck {
+            worker: None,
+            path: Some(path.display().to_string()),
+            reopen: true,
+            ..check.clone()
+        },
+        observed: Default::default(),
+        deferred: spec.resume.is_none() && commitment.rollout_bytes == 0,
+    };
     Ok(StrictOpened {
+        commitment,
         opened: attach(
             spec,
             server.clone(),
             native_id.clone(),
             Some(model),
             rx,
-            Some(check),
+            Some(bound),
         ),
         native_id,
         path: path
@@ -347,6 +292,71 @@ async fn handshake(
             .ok_or_else(|| lost("invalid Codex path"))?
             .to_owned(),
     })
+}
+
+pub(super) struct Binding {
+    spec: SessionSpec,
+    pub(super) check: StrictCheck,
+    pub(super) observed: Arc<std::sync::Mutex<Observed>>,
+    deferred: bool,
+}
+
+impl Binding {
+    pub(super) async fn verify(
+        &self,
+        server: &Server,
+        previous: &HistoryCommitment,
+        appended: Option<Observed>,
+    ) -> Result<HistoryCommitment, Failure> {
+        let thread = self
+            .spec
+            .resume
+            .as_deref()
+            .ok_or_else(|| lost("missing Codex binding"))?;
+        let path = Path::new(
+            self.check
+                .path
+                .as_deref()
+                .ok_or_else(|| lost("missing Codex path"))?,
+        );
+        if appended.is_none()
+            && self.deferred
+            && previous.turn_count == 0
+            && previous.rollout_bytes == 0
+            && path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            // Codex cannot read a fresh thread until it writes the first rollout.
+            History::default().verify_commitment(previous)?;
+            rollout(path, Some(previous), true, thread, None).await?;
+            return Ok(previous.clone());
+        }
+        let read = server
+            .call(
+                "thread/read",
+                json!({"threadId":thread,"includeTurns":true}),
+            )
+            .await
+            .map_err(|_| lost("cannot read Codex history"))?;
+        let source = identity(&self.spec, &self.check, &read, false)?;
+        let current = history(server, &read, &self.check)
+            .await
+            .map_err(|_| lost("cannot verify Codex history"))?;
+        drop(read);
+        if let Some(turn) = &appended {
+            current.verify_append(previous, turn)?;
+        } else {
+            current.verify_commitment(previous)?;
+        }
+        if self.check.source_policy.is_some()
+            && let Some(last) = current.last()
+        {
+            super::source_policy::verify_rollout(&source, thread, last, &self.spec.cwd).await?;
+        }
+        let bytes = rollout(&source, Some(previous), false, thread, appended).await?;
+        Ok(current.commitment(bytes))
+    }
 }
 
 pub(super) async fn open(
@@ -408,6 +418,7 @@ mod tests {
             env: Default::default(),
         };
         let check = StrictCheck {
+            commitment: None,
             source_policy: None,
             home: cwd.display().to_string(),
             path: None,

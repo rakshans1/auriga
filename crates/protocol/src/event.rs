@@ -29,7 +29,7 @@ pub struct Event {
 pub enum EventBody {
     /// A session was created. Always the session's first event.
     #[serde(rename = "session.created")]
-    SessionCreated { info: SessionInfo },
+    SessionCreated { info: Box<SessionInfo> },
     /// The session's state changed.
     #[serde(rename = "session.state")]
     SessionState {

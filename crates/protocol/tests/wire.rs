@@ -110,6 +110,7 @@ fn policy_defaults() {
 #[test]
 fn flattened_fields_never_collide() {
     let info = SessionInfo {
+        history_commitment: None,
         source_policy: None,
         strict_resume: false,
         home: None,
@@ -142,7 +143,9 @@ fn flattened_fields_never_collide() {
         seq: 1,
         turn: None,
         at: "t".into(),
-        body: EventBody::SessionCreated { info },
+        body: EventBody::SessionCreated {
+            info: Box::new(info),
+        },
     };
     let j = roundtrip(&ev);
     assert_eq!(j["session"], "ses_1");

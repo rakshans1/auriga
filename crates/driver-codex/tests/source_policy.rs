@@ -63,7 +63,17 @@ impl Case {
             }
         });
         edit(&mut context["payload"]);
-        fs::write(&self.request.path, format!("{meta}\n{context}\n")).unwrap();
+        let event = |payload: Value| json!({"type":"event_msg", "payload":payload});
+        let rows = [
+            meta,
+            event(json!({"type":"task_started","turn_id":FIRST})),
+            context,
+            event(json!({"type":"user_message","message":"previous"})),
+            event(json!({"type":"agent_message","message":"ok"})),
+            event(json!({"type":"task_complete","turn_id":FIRST,"last_agent_message":"ok"})),
+        ];
+        let rollout: String = rows.into_iter().map(|row| format!("{row}\n")).collect();
+        fs::write(&self.request.path, rollout).unwrap();
     }
 
     fn reply(&self, edit: impl FnOnce(&mut Value)) {
@@ -331,4 +341,200 @@ async fn fresh_strict_threads_also_enforce_read_only_permissions() {
         }
         m.shutdown().await;
     }
+}
+
+// Run the same cold send from a new daemon after each mutation, so that an
+// explicit no-turn verification failure cannot mask a missing send-time check.
+#[test]
+fn cold_history_rejects_same_id_replacements_and_lost_tails_before_sending() {
+    for mutation in [
+        "source prompt",
+        "source reply",
+        "appended prompt",
+        "appended reply",
+        "provider tail",
+        "both tails",
+        "rollout only",
+        "resume reply",
+    ] {
+        let mut c = Case::new();
+        c.persist_contexts();
+        c.rollout(|_| {});
+        c.reply(|_| {});
+        let initial_rollout = fs::read(&c.request.path).unwrap();
+        let (id, checkpoint) = daemon(async {
+            let m = c.manager().await;
+            let s = m.import_session(c.request.clone()).await.unwrap().session;
+            let original = s.history_commitment.unwrap();
+            assert_eq!(original.turn_count, 1);
+            assert!(!original.pending);
+            assert_eq!(prompt(&m, &s.id, "follow-up").await, TurnStatus::Completed);
+            let checkpoint = m
+                .get_session(&s.id)
+                .unwrap()
+                .session
+                .history_commitment
+                .unwrap();
+            assert_eq!(checkpoint.turn_count, 2);
+            assert!(!checkpoint.pending);
+            assert_ne!(checkpoint.sha256, original.sha256);
+            assert!(checkpoint.rollout_bytes > original.rollout_bytes);
+            assert_ne!(checkpoint.rollout_sha256, original.rollout_sha256);
+            m.shutdown().await;
+            (s.id, checkpoint)
+        });
+        let state = c.dir.path().join("state");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+        let turns = &mut saved["thread"]["turns"];
+        match mutation {
+            "source prompt" => turns[0]["items"][0]["content"][0]["text"] = json!("altered"),
+            "source reply" => turns[0]["items"][1]["text"] = json!("altered"),
+            "appended prompt" => turns[1]["items"][0]["content"][0]["text"] = json!("altered"),
+            "appended reply" => turns[1]["items"][1]["text"] = json!("altered"),
+            "provider tail" | "both tails" => {
+                turns.as_array_mut().unwrap().pop();
+                if mutation == "both tails" {
+                    fs::write(&c.request.path, initial_rollout).unwrap();
+                }
+            }
+            "rollout only" => {
+                // Preserve byte length, metadata, task IDs and the entire provider response.
+                let before = fs::read_to_string(&c.request.path).unwrap();
+                let after = before.replace("echo: follow-up", "echo: corrupted");
+                assert_ne!(before, after);
+                assert_eq!(before.len(), after.len());
+                fs::write(&c.request.path, after).unwrap();
+            }
+            "resume reply" => {
+                let mut resume = saved.clone();
+                resume["thread"]["turns"][1]["items"][1]["text"] = json!("altered");
+                saved["resume"] = resume;
+            }
+            _ => unreachable!(),
+        }
+        fs::write(state, saved.to_string()).unwrap();
+        daemon(async {
+            let m = c.manager().await;
+            assert!(m.verify_session(&id).await.is_err(), "{mutation}");
+            assert_eq!(
+                m.get_session(&id)
+                    .unwrap()
+                    .session
+                    .history_commitment
+                    .as_ref(),
+                Some(&checkpoint)
+            );
+            m.shutdown().await;
+        });
+        daemon(async {
+            let m = c.manager().await;
+            assert_eq!(
+                prompt(&m, &id, "must never send").await,
+                TurnStatus::Failed,
+                "{mutation}"
+            );
+            m.shutdown().await;
+        });
+        assert_eq!(c.calls("turn/start").len(), 1, "{mutation}");
+        assert!(c.calls("thread/start").is_empty());
+        assert!(c.calls("turn/steer").is_empty());
+    }
+}
+
+#[test]
+fn fresh_history_can_be_verified_after_restart_without_a_prompt() {
+    let mut c = Case::new();
+    c.persist_contexts();
+    let (id, commitment) = daemon(async {
+        let m = c.manager().await;
+        let request = serde_json::from_value(json!({
+            "provider":"codex","strict_resume":true,"cwd":c.request.cwd,
+            "source_policy":"read_only_on_request","policy":{"mode":"ask","network":false}
+        }))
+        .unwrap();
+        let s = m.create_session(request).await.unwrap().session;
+        assert_eq!(s.history_commitment.unwrap().turn_count, 0);
+        assert_eq!(prompt(&m, &s.id, "new thread").await, TurnStatus::Completed);
+        let commitment = m
+            .get_session(&s.id)
+            .unwrap()
+            .session
+            .history_commitment
+            .unwrap();
+        assert_eq!(commitment.turn_count, 1);
+        m.shutdown().await;
+        (s.id, commitment)
+    });
+    daemon(async {
+        let m = c.manager().await;
+        let verified = m.verify_session(&id).await.unwrap();
+        assert_eq!(verified.history_commitment, Some(commitment));
+        m.shutdown().await;
+    });
+    assert_eq!(c.calls("thread/start").len(), 1);
+    assert_eq!(c.calls("turn/start").len(), 1);
+    assert_eq!(c.calls("thread/resume").len(), 1);
+}
+
+#[test]
+fn unconfirmed_completion_fences_the_next_cold_open() {
+    let mut c = Case::new();
+    c.persist_contexts();
+    c.rollout(|_| {});
+    c.reply(|_| {});
+    c.cfg
+        .base_env
+        .as_mut()
+        .unwrap()
+        .push(("FAKE_CODEX_CORRUPT_REPLY".into(), "1".into()));
+    let id = daemon(async {
+        let m = c.manager().await;
+        let s = m.import_session(c.request.clone()).await.unwrap().session;
+        assert_eq!(prompt(&m, &s.id, "fresh input").await, TurnStatus::Failed);
+        m.shutdown().await;
+        s.id
+    });
+    // Restore *both* native artifacts to the exact pre-send prefix. Only the
+    // durable pending flag can distinguish this state from a clean restart.
+    c.rollout(|_| {});
+    c.reply(|_| {});
+    daemon(async {
+        let m = c.manager().await;
+        let evidence = m
+            .get_session(&id)
+            .unwrap()
+            .session
+            .history_commitment
+            .unwrap();
+        assert!(evidence.pending);
+        assert_eq!(evidence.turn_count, 1);
+        assert!(m.verify_session(&id).await.is_err());
+        assert!(
+            m.start_turn(&id, Input::text("must never retry"))
+                .await
+                .is_err()
+        );
+        assert!(m.steer(&id, Input::text("must never steer")).await.is_err());
+        assert_eq!(c.calls("thread/resume").len(), 1);
+        assert!(c.calls("turn/steer").is_empty());
+        m.shutdown().await;
+    });
+    assert_eq!(c.calls("turn/start").len(), 1);
+}
+
+#[tokio::test]
+async fn warm_writer_rechecks_provider_history_before_sending() {
+    let c = Case::new();
+    c.rollout(|_| {});
+    c.reply(|_| {});
+    let m = c.manager().await;
+    let s = m.import_session(c.request.clone()).await.unwrap().session;
+    assert!(s.live);
+    c.reply(|r| r["thread"]["turns"][0]["items"][1]["text"] = json!("substituted"));
+    assert_eq!(
+        prompt(&m, &s.id, "must never send").await,
+        TurnStatus::Failed
+    );
+    assert!(c.calls("turn/start").is_empty());
+    m.shutdown().await;
 }

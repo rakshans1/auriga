@@ -167,9 +167,22 @@ pub enum CodexSourcePolicy {
     ReadOnlyOnRequest,
 }
 
+/// Last verified native history. Pending means a send may have reached Codex
+/// and no subsequent send is safe until this writer confirms completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryCommitment {
+    pub turn_count: u64,
+    pub sha256: String,
+    pub rollout_bytes: u64,
+    pub rollout_sha256: String,
+    pub pending: bool,
+}
+
 /// A session as `session.get` / `session.list` report it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_commitment: Option<HistoryCommitment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_policy: Option<crate::CodexSourcePolicy>,
     /// Require verified Codex identity and never fall back to a fresh thread.

@@ -55,7 +55,49 @@ fn release(owner: &mut Option<File>) -> Result<()> {
     Ok(())
 }
 
+fn lost(reason: &str) -> Failure {
+    Failure::new(FailureClass::ResumeLost, reason)
+}
+
+pub(super) fn clean(info: &SessionInfo) -> Result<&HistoryCommitment> {
+    info.history_commitment
+        .as_ref()
+        .filter(|h| !h.pending)
+        .ok_or_else(|| lost("strict history missing or unresolved").into())
+}
+
 impl SessionManager {
+    /// A cold proof, even when this daemon already has the thread attached.
+    /// Never disturb the owner of a live request or implicitly retry a send.
+    pub async fn verify_session(&self, id: &SessionId) -> Result<SessionInfo> {
+        let inner = &self.inner;
+        let sess = inner.sess(id)?;
+        let _gate = sess.lifecycle.lock().await;
+        let info = inner.info(id)?;
+        if !info.strict_resume
+            || !matches!(info.state, SessionState::Idle | SessionState::Done)
+            || sess.rt().current.is_some()
+            || !sess.rt().pending.is_empty()
+        {
+            return Err(CoreError::InvalidState(
+                "verification requires a quiescent strict session".into(),
+            ));
+        }
+        let proof = clean(&info)?;
+        // Codex may defer its first rollout until the first prompt. Detaching
+        // that sole live writer would destroy the very thread being checked.
+        if proof.turn_count == 0 && info.path.as_deref().is_none_or(|p| !Path::new(p).is_file()) {
+            return Err(lost("no durable rollout for an empty Codex thread").into());
+        }
+        inner.ensure_claim(&sess, &info)?;
+        inner.detach(&sess, None).await?;
+        inner.make_room(id).await;
+        let mut slot = sess.live.lock().await;
+        let opened = inner.reopen_strict(&sess, &info).await?;
+        inner.install(&sess, &mut slot, opened);
+        inner.info(id)
+    }
+
     /// Verify and attach to existing history without issuing a turn.
     pub(super) async fn import_once(
         &self,
@@ -139,6 +181,7 @@ impl SessionManager {
                 return Err(e);
             }
         };
+        info.history_commitment = Some(verified.commitment);
         info.native_id = Some(verified.native_id);
         info.path = Some(verified.path);
         // Publish the runtime and durable binding together. Readers of a newly
@@ -169,7 +212,9 @@ impl SessionManager {
         inner.emit(
             &info.id,
             None,
-            EventBody::SessionCreated { info: info.clone() },
+            EventBody::SessionCreated {
+                info: Box::new(info.clone()),
+            },
         );
         inner.install(&sess, &mut slot, opened);
         drop(slot);
@@ -181,6 +226,45 @@ impl SessionManager {
 }
 
 impl Inner {
+    /// Serialize validation, durable intent and send under the same native writer lock.
+    pub(super) async fn begin_history(&self, id: &SessionId, live: &mut dyn Live) -> Result<()> {
+        let info = self.info(id)?;
+        let previous = clean(&info)?;
+        live.verify_history(previous).await?;
+        let pending = HistoryCommitment {
+            pending: true,
+            ..previous.clone()
+        };
+        self.store().update_history(id, previous, &pending)?;
+        Ok(())
+    }
+
+    pub(super) async fn complete_history(
+        &self,
+        sess: &Sess,
+        generation: u64,
+        turn: &TurnId,
+    ) -> Result<()> {
+        let mut slot = sess.live.lock().await;
+        let live = slot
+            .as_mut()
+            .ok_or_else(|| lost("strict writer disappeared"))?;
+        let pending = self
+            .info(&sess.id)?
+            .history_commitment
+            .filter(|c| c.pending)
+            .ok_or_else(|| lost("missing strict send intent"))?;
+        let next = live.history_checkpoint(&pending).await?;
+        {
+            let rt = sess.rt();
+            if rt.generation != generation || rt.current.as_ref() != Some(turn) || !rt.is_live {
+                return Err(lost("strict writer changed before checkpoint").into());
+            }
+        }
+        self.store().update_history(&sess.id, &pending, &next)?;
+        Ok(())
+    }
+
     fn strict_spec(&self, info: &SessionInfo, reopen: bool) -> Result<(SessionSpec, StrictCheck)> {
         if info.provider.as_str() != "codex"
             || !info.env.is_empty()
@@ -228,6 +312,7 @@ impl Inner {
         Ok((
             spec,
             StrictCheck {
+                commitment: info.history_commitment.clone(),
                 source_policy: info.source_policy,
                 home,
                 path: info.path.clone(),
@@ -257,6 +342,7 @@ impl Inner {
     }
 
     pub(super) async fn reopen_strict(&self, sess: &Sess, info: &SessionInfo) -> Result<Opened> {
+        let expected = clean(info)?;
         let (spec, mut check) = self.strict_spec(info, true)?;
         self.ensure_claim(sess, info)?;
         check.worker = self.previous_writer(&info.id)?;
@@ -264,7 +350,8 @@ impl Inner {
             .driver(&info.provider)?
             .open_strict(spec, check)
             .await?;
-        if Some(&verified.native_id) != info.native_id.as_ref()
+        if &verified.commitment != expected
+            || Some(&verified.native_id) != info.native_id.as_ref()
             || Some(&verified.path) != info.path.as_ref()
         {
             verified.opened.live.close().await?;

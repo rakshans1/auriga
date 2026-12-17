@@ -21,6 +21,8 @@ pub enum StoreError {
     NativeOwned,
     #[error("strict sessions require a bound Codex thread")]
     InvalidBinding,
+    #[error("invalid or stale Codex history commitment")]
+    InvalidHistory,
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     #[error("io: {0}")]
@@ -63,6 +65,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     expected_turn_count INTEGER,
     expected_last_turn_id TEXT,
     source_policy TEXT,
+    history_commitment TEXT,
     state TEXT NOT NULL,
     limited TEXT,
     title TEXT,
@@ -169,6 +172,7 @@ impl Store {
             ("expected_turn_count", "INTEGER"),
             ("expected_last_turn_id", "TEXT"),
             ("source_policy", "TEXT"),
+            ("history_commitment", "TEXT"),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
@@ -228,14 +232,23 @@ impl Store {
     }
 
     pub fn insert_session(&self, s: &SessionInfo) -> Result<()> {
+        // Keyed imports already run under the FULL-sync ownership transaction.
+        // Give fresh threads and unkeyed imports the same durability guarantee.
+        if s.history_commitment.is_some() && self.conn.is_autocommit() {
+            return self.import_write(|| self.insert_session_row(s));
+        }
+        self.insert_session_row(s)
+    }
+
+    fn insert_session_row(&self, s: &SessionInfo) -> Result<()> {
         validate_binding(s)?;
         let source_policy = s.source_policy.as_ref().map(|policy| match policy {
             CodexSourcePolicy::ReadOnlyOnRequest => "read_only_on_request",
         });
         self.conn.execute(
             "INSERT INTO sessions (id, provider, account, native_id, cwd, model, effort, policy, labels, state, limited, title, created_at, updated_at, env,
-             strict_resume, home, path, expected_turn_count, expected_last_turn_id, source_policy)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+             strict_resume, home, path, expected_turn_count, expected_last_turn_id, source_policy, history_commitment)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 s.id.as_str(),
                 s.provider.as_str(),
@@ -260,9 +273,49 @@ impl Store {
                 s.expected_turn_count,
                 s.expected_last_turn_id,
                 source_policy,
+                s.history_commitment.as_ref().map(serde_json::to_string).transpose()?,
             ],
         )?;
         Ok(())
+    }
+
+    /// Fence a send before contacting Codex, or publish its verified successor.
+    /// A stale manager must never overwrite another writer or a released session.
+    pub fn update_history(
+        &self,
+        id: &SessionId,
+        expected: &HistoryCommitment,
+        next: &HistoryCommitment,
+    ) -> Result<()> {
+        let valid = if expected.pending {
+            !next.pending
+                && expected.turn_count.checked_add(1) == Some(next.turn_count)
+                && next.rollout_bytes >= expected.rollout_bytes
+        } else {
+            next == &HistoryCommitment {
+                pending: true,
+                ..expected.clone()
+            }
+        };
+        if !valid || !valid_digests(next) {
+            return Err(StoreError::InvalidHistory);
+        }
+        self.import_write(|| {
+            let changed = self.conn.execute(
+                "UPDATE sessions SET history_commitment = ?3
+                 WHERE id = ?1 AND strict_resume = 1 AND provider = 'codex'
+                   AND state <> 'ended' AND history_commitment = ?2",
+                params![
+                    id.as_str(),
+                    serde_json::to_string(expected)?,
+                    serde_json::to_string(next)?
+                ],
+            )?;
+            if changed != 1 {
+                return Err(StoreError::InvalidHistory);
+            }
+            Ok(())
+        })
     }
 
     pub fn set_session_state(
@@ -667,7 +720,21 @@ impl Store {
     }
 }
 
+fn valid_digests(history: &HistoryCommitment) -> bool {
+    [&history.sha256, &history.rollout_sha256]
+        .into_iter()
+        .all(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn validate_binding(s: &SessionInfo) -> Result<()> {
+    if let Some(history) = &s.history_commitment
+        && (!s.strict_resume
+            || !valid_digests(history)
+            || s.expected_turn_count
+                .is_some_and(|n| history.turn_count < n))
+    {
+        return Err(StoreError::InvalidHistory);
+    }
     if s.strict_resume
         && (s.provider.as_str() != "codex"
             || s.native_id.as_deref().is_none_or(str::is_empty)
@@ -697,7 +764,7 @@ const SESSION_SELECT: &str = "SELECT s.id, s.provider, s.account, s.native_id, s
     (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
     (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id AND r.state = 'pending'),
     (SELECT COALESCE(MAX(cursor), 0) FROM events e WHERE e.session_id = s.id),
-    s.env, s.strict_resume, s.home, s.path, s.expected_turn_count, s.expected_last_turn_id, s.source_policy
+    s.env, s.strict_resume, s.home, s.path, s.expected_turn_count, s.expected_last_turn_id, s.source_policy, s.history_commitment
     FROM sessions s";
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInfo>> {
@@ -722,6 +789,11 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
                 Some("read_only_on_request") => Some(CodexSourcePolicy::ReadOnlyOnRequest),
                 Some(_) => return Err(StoreError::InvalidBinding),
             },
+            history_commitment: r
+                .get::<_, Option<String>>(24)?
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             cwd: r.get(4)?,
             model: r.get(5)?,
             effort: r.get(6)?,
@@ -742,7 +814,7 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
             live: false,
             last_cursor: r.get::<_, i64>(16)? as u64,
         };
-        if info.source_policy.is_some() {
+        if info.source_policy.is_some() || info.history_commitment.is_some() {
             validate_binding(&info)?;
         }
         Ok(info)
@@ -809,6 +881,7 @@ mod tests {
             expected_turn_count: None,
             expected_last_turn_id: None,
             source_policy: None,
+            history_commitment: None,
             cwd: "/tmp".into(),
             model: None,
             effort: None,
@@ -838,6 +911,146 @@ mod tests {
             expected_last_turn_id: Some("turn-3".into()),
             ..session(id)
         }
+    }
+
+    fn checkpoint() -> HistoryCommitment {
+        HistoryCommitment {
+            turn_count: 3,
+            sha256: "a".repeat(64),
+            rollout_bytes: 512,
+            rollout_sha256: "b".repeat(64),
+            pending: false,
+        }
+    }
+
+    #[test]
+    fn history_cas_is_durable_across_competing_connections_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let a = Store::open(&path).unwrap();
+        let b = Store::open(&path).unwrap();
+        let mut info = adopted("strict");
+        let id = &info.id;
+        let first = checkpoint();
+        let pending = HistoryCommitment {
+            pending: true,
+            ..first.clone()
+        };
+        let next = HistoryCommitment {
+            turn_count: 4,
+            sha256: "c".repeat(64),
+            rollout_bytes: 768,
+            rollout_sha256: "d".repeat(64),
+            pending: false,
+        };
+        info.history_commitment = Some(first.clone());
+        assert!(a.begin_import("op", "request").unwrap());
+        assert!(a.commit_import("op", &info).unwrap());
+        assert_eq!(b.get_session(id).unwrap().unwrap(), info);
+        assert!(a.update_history(id, &first, &next).is_err());
+        a.update_history(id, &first, &pending).unwrap();
+        assert!(b.update_history(id, &first, &pending).is_err());
+        drop(a);
+        drop(b);
+
+        let st = Store::open(&path).unwrap();
+        assert_eq!(
+            st.get_session(id)
+                .unwrap()
+                .unwrap()
+                .history_commitment
+                .as_ref(),
+            Some(&pending)
+        );
+        assert!(st.update_history(id, &pending, &first).is_err());
+        let mut invalid = next.clone();
+        invalid.rollout_bytes = 0;
+        assert!(st.update_history(id, &pending, &invalid).is_err());
+        st.update_history(id, &pending, &next).unwrap();
+        assert!(st.update_history(id, &pending, &next).is_err());
+        drop(st);
+
+        let st = Store::open(&path).unwrap();
+        assert_eq!(
+            st.get_session(id)
+                .unwrap()
+                .unwrap()
+                .history_commitment
+                .as_ref(),
+            Some(&next)
+        );
+        st.set_session_state(id, SessionState::Ended, None, "now")
+            .unwrap();
+        let pending = HistoryCommitment {
+            pending: true,
+            ..next.clone()
+        };
+        assert!(st.update_history(id, &next, &pending).is_err());
+    }
+
+    #[test]
+    fn rejects_malformed_or_truncated_history_metadata() {
+        let st = Store::open_in_memory().unwrap();
+        let mut info = adopted("strict");
+        for corrupt in [
+            HistoryCommitment {
+                sha256: "short".into(),
+                ..checkpoint()
+            },
+            HistoryCommitment {
+                rollout_sha256: "z".repeat(64),
+                ..checkpoint()
+            },
+            HistoryCommitment {
+                turn_count: 2,
+                ..checkpoint()
+            },
+        ] {
+            info.history_commitment = Some(corrupt);
+            assert!(matches!(
+                st.insert_session(&info),
+                Err(StoreError::InvalidHistory)
+            ));
+        }
+        let mut ordinary = session("regular");
+        ordinary.history_commitment = Some(checkpoint());
+        assert!(matches!(
+            st.insert_session(&ordinary),
+            Err(StoreError::InvalidHistory)
+        ));
+    }
+
+    #[test]
+    fn legacy_strict_binding_cannot_be_silently_reanchored() {
+        let st = Store::open_in_memory().unwrap();
+        let mut info = adopted("legacy");
+        info.source_policy = Some(CodexSourcePolicy::ReadOnlyOnRequest);
+        info.policy.network = false;
+        assert!(st.begin_import("legacy-op", "request").unwrap());
+        assert!(st.commit_import("legacy-op", &info).unwrap());
+        let conn = st.conn;
+        conn.execute_batch("ALTER TABLE sessions DROP COLUMN history_commitment")
+            .unwrap();
+        let st = Store::init(conn).unwrap();
+        assert_eq!(st.get_session(&info.id).unwrap().unwrap(), info);
+        let pending = HistoryCommitment {
+            pending: true,
+            ..checkpoint()
+        };
+        assert!(
+            st.update_history(&info.id, &checkpoint(), &pending)
+                .is_err()
+        );
+        st.set_session_state(&info.id, SessionState::Ended, None, "now")
+            .unwrap();
+        let closed = st.get_session(&info.id).unwrap().unwrap();
+        assert_eq!(closed.state, SessionState::Ended);
+        assert!(closed.history_commitment.is_none());
+        assert!(!st.native_owned("thread-1").unwrap());
+        st.conn
+            .execute("UPDATE sessions SET history_commitment = 'null'", [])
+            .unwrap();
+        assert!(st.get_session(&info.id).is_err());
     }
 
     #[test]
@@ -985,8 +1198,10 @@ mod tests {
         let old = st.get_session(&"old".into()).unwrap().unwrap();
         assert!(!old.strict_resume && old.home.is_none() && old.env.is_empty());
         assert!(old.source_policy.is_none());
+        assert!(old.history_commitment.is_none());
         assert!(st.native_owned("existing").unwrap());
         let mut strict = adopted("new");
+        strict.history_commitment = Some(checkpoint());
         strict.source_policy = Some(CodexSourcePolicy::ReadOnlyOnRequest);
         strict.policy.network = false;
         st.insert_session(&strict).unwrap();

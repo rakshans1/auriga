@@ -26,8 +26,9 @@ impl Case {
         let home = root.join(".codex");
         fs::create_dir_all(home.join("sessions")).unwrap();
         let path = home.join("sessions/rollout-test.jsonl");
-        fs::write(&path, "").unwrap();
         let id = "00000000-0000-7000-8000-000000000001";
+        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":root}});
+        fs::write(&path, format!("{meta}\n")).unwrap();
         let request = serde_json::from_value(json!({
             "migration_id":KEY, "provider":"codex", "account":"default",
             "native_id":id, "home":home, "cwd":root, "path":path, "model":"fake-model",

@@ -169,6 +169,7 @@ async fn strict_codex_capability_and_import_wire_are_explicit() {
         json!([
             "codex.strict_resume.v1",
             "codex.import_barrier.v1",
+            "codex.history_commitment.v1",
             "codex.read_only_adoption.v1"
         ])
     );

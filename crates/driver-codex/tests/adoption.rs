@@ -18,8 +18,9 @@ impl Case {
         let home = root.join(".codex");
         fs::create_dir_all(home.join("sessions")).unwrap();
         let path = home.join("sessions/rollout-example.jsonl");
-        fs::write(&path, "").unwrap();
         let id = "00000000-0000-7000-8000-000000000001";
+        let meta = json!({"type":"session_meta","payload":{"id":id,"cwd":root}});
+        fs::write(&path, format!("{meta}\n")).unwrap();
         let import = serde_json::from_value(json!({
             "provider":"codex","account":"default","home":home,"cwd":root,"path":path,
             "native_id":id,"model":"fake-model","effort":"high",
@@ -288,4 +289,62 @@ async fn redirecting_a_named_account_blocks_even_a_live_turn() {
     lost(&m, &s.id).await;
     assert!(!c.log().contains("turn/start"));
     m.close_session(&s.id).await.unwrap();
+}
+
+#[tokio::test]
+async fn pending_strict_send_allows_only_the_current_approval_exchange() {
+    let c = Case::new();
+    let m = c.manager("data", "TEST").await;
+    let s = m.import_session(c.import.clone()).await.unwrap().session;
+    let id = &s.id;
+    let mut expected = s.history_commitment.unwrap();
+    assert!(!expected.pending);
+    m.start_turn(id, Input::text("write file")).await.unwrap();
+    let EventBody::ItemStarted { item } = wait_for(&m, id, |e| {
+        matches!(e, EventBody::ItemStarted { item } if matches!(&item.body, ItemBody::Request(r) if r.state == RequestState::Pending))
+    }).await else { unreachable!() };
+    let ItemBody::Request(request) = item.body else {
+        unreachable!()
+    };
+    assert!(matches!(request.ask, Ask::Approval(_)));
+    let busy = m.get_session(id).unwrap().session;
+    assert_eq!(busy.state, SessionState::NeedsYou);
+    expected.pending = true;
+    assert_eq!(busy.history_commitment, Some(expected));
+    assert!(m.verify_session(id).await.is_err());
+    assert!(
+        m.start_turn(id, Input::text("must not queue"))
+            .await
+            .is_err()
+    );
+    assert!(m.steer(id, Input::text("must not steer")).await.is_err());
+    m.respond(&request.request_id, Decision::Deny { message: None }, None)
+        .await
+        .unwrap();
+    let terminal = wait_for(&m, id, |e| matches!(e, EventBody::TurnTerminal { .. })).await;
+    assert!(
+        matches!(
+            terminal,
+            EventBody::TurnTerminal {
+                status: TurnStatus::Completed,
+                ..
+            }
+        ),
+        "{terminal:?}"
+    );
+    let committed = m
+        .get_session(id)
+        .unwrap()
+        .session
+        .history_commitment
+        .unwrap();
+    assert!(!committed.pending);
+    assert_eq!(committed.turn_count, 2);
+    let state: serde_json::Value =
+        serde_json::from_slice(&fs::read(c.root.join("state")).unwrap()).unwrap();
+    assert_eq!(state["thread"]["turns"][1]["items"][1]["text"], "refused");
+    assert!(!c.root.join("hello.txt").exists());
+    assert_eq!(c.log().matches("\"method\":\"turn/start\"").count(), 1);
+    assert!(!c.log().contains("turn/steer"));
+    m.shutdown().await;
 }

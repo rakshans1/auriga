@@ -44,6 +44,7 @@ pub struct Opened {
 /// Independently supplied identity constraints for a strict open.
 #[derive(Debug, Clone)]
 pub struct StrictCheck {
+    pub commitment: Option<HistoryCommitment>,
     pub source_policy: Option<CodexSourcePolicy>,
     pub home: String,
     pub path: Option<String>,
@@ -55,6 +56,7 @@ pub struct StrictCheck {
 }
 
 pub struct StrictOpened {
+    pub commitment: HistoryCommitment,
     pub opened: Opened,
     pub native_id: String,
     pub path: String,
@@ -136,6 +138,25 @@ pub trait Driver: Send + Sync {
 
 #[async_trait]
 pub trait Live: Send {
+    /// Recheck strict history on a warm writer before admitting a send.
+    async fn verify_history(&mut self, _previous: &HistoryCommitment) -> Result<(), Failure> {
+        Err(Failure::new(
+            FailureClass::ResumeLost,
+            "history verification unavailable",
+        ))
+    }
+
+    /// Prove exactly one additional completed turn before publishing success.
+    async fn history_checkpoint(
+        &mut self,
+        _previous: &HistoryCommitment,
+    ) -> Result<HistoryCommitment, Failure> {
+        Err(Failure::new(
+            FailureClass::ResumeLost,
+            "history checkpoint unavailable",
+        ))
+    }
+
     /// Start a turn with `input`. Returns once the input is handed to the CLI.
     async fn start(&mut self, input: &Input) -> Result<(), Failure>;
 
