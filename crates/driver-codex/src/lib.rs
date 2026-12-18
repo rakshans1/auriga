@@ -184,8 +184,19 @@ pub fn turn_overrides(spec: &SessionSpec) -> Value {
     p
 }
 
-fn text_input(text: &str) -> Value {
-    json!([{ "type": "text", "text": text, "text_elements": [] }])
+/// Build a turn from a snapshot. The CLI must never reopen an attachment path.
+pub fn turn_input(input: &Input) -> Result<Value, Failure> {
+    auriga_core::images::validate_inline(input)?;
+    let mut items = vec![json!({ "type": "text", "text": input.text, "text_elements": [] })];
+    for image in &input.images {
+        let data = image
+            .data
+            .as_deref()
+            .ok_or_else(|| Failure::new(FailureClass::ProviderError, "missing image data"))?;
+        let url = format!("data:{};base64,{data}", image.media_type);
+        items.push(json!({ "type": "image", "url": url }));
+    }
+    Ok(Value::Array(items))
 }
 
 /// A probe from `account/read`, `model/list` and `account/rateLimits/read` results.
@@ -235,6 +246,10 @@ pub fn probe_from(
 
 #[async_trait]
 impl Driver for CodexDriver {
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     fn provider(&self) -> ProviderId {
         PROVIDER.into()
     }
@@ -488,6 +503,24 @@ struct CodexLive {
 }
 
 impl CodexLive {
+    // Direct Live callers bypass the manager. Reject unsupported content before
+    // touching the text-only history or marking an in-flight steer.
+    async fn prepare_input(&self, input: &Input) -> Result<Value, Failure> {
+        if input.images.is_empty() {
+            return turn_input(input);
+        }
+        if self.binding.is_some() {
+            return Err(Failure::new(
+                FailureClass::ProviderError,
+                "strict Codex history verification supports text inputs only",
+            ));
+        }
+        let input = input.clone();
+        tokio::task::spawn_blocking(move || turn_input(&input))
+            .await
+            .map_err(|_| Failure::new(FailureClass::ProviderError, "image validation failed"))?
+    }
+
     fn current_turn(&self) -> Option<String> {
         self.mapper
             .lock()
@@ -553,7 +586,7 @@ impl Live for CodexLive {
     async fn start(&mut self, input: &Input) -> Result<(), Failure> {
         let mut params = self.overrides.clone();
         params["threadId"] = json!(self.thread);
-        params["input"] = text_input(&input.text);
+        params["input"] = self.prepare_input(input).await?;
         if let Some(binding) = &self.binding {
             binding
                 .observed
@@ -587,6 +620,7 @@ impl Live for CodexLive {
         let turn = self
             .current_turn()
             .ok_or_else(|| Failure::new(FailureClass::ProviderError, "no running codex turn"))?;
+        let items = self.prepare_input(input).await?;
         if let Some(binding) = &self.binding {
             binding
                 .observed
@@ -594,10 +628,11 @@ impl Live for CodexLive {
                 .unwrap_or_else(|e| e.into_inner())
                 .steering(&turn)?;
         }
-        let reply = self.server
+        let reply = self
+            .server
             .call(
                 "turn/steer",
-                json!({ "threadId": self.thread, "expectedTurnId": turn, "input": text_input(&input.text) }),
+                json!({ "threadId": self.thread, "expectedTurnId": turn, "input": items }),
             )
             .await?;
         if let Some(binding) = &self.binding {

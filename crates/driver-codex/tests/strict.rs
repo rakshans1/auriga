@@ -1,7 +1,7 @@
 //! Exercise strict adoption through the app-server wire, with only synthetic local data.
 use auriga_core::{Driver, DriverEvent, SessionSpec, StrictCheck, StrictOpened};
 use auriga_driver_codex::CodexDriver;
-use auriga_protocol::{Failure, FailureClass, Input, Policy, TurnStatus, rpc::Account};
+use auriga_protocol::{Failure, FailureClass, ImageInput, Input, Policy, TurnStatus, rpc::Account};
 use serde_json::{Value, json};
 use std::{fs, path::PathBuf, time::Duration};
 
@@ -302,4 +302,37 @@ async fn explicit_fresh_strict_start_returns_a_pinned_path_without_a_prompt() {
     assert_eq!(f.calls("thread/start").len(), 1);
     assert_eq!(f.calls("thread/resume").len(), 1);
     assert!(f.calls("turn/start").is_empty());
+}
+
+#[tokio::test]
+async fn direct_image_rejections_leave_strict_history_usable() {
+    let f = Fixture::new();
+    f.seed(|_| {});
+    let mut session = f.open().await.unwrap();
+    let live = &mut session.opened.live;
+    let image = Input::text("private").with_image(ImageInput::base64("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"));
+    assert!(live.start(&image).await.is_err());
+    f.no_prompt_or_fresh_thread();
+    live.start(&Input::text("slow")).await.unwrap();
+    assert!(live.steer(&image).await.is_err());
+    assert!(f.calls("turn/steer").is_empty());
+    live.steer(&Input::text("continue")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let DriverEvent::TurnEnded { status, .. } =
+                session.opened.events.recv().await.unwrap()
+            {
+                assert_eq!(status, TurnStatus::Completed);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let updated = live
+        .history_checkpoint(&session.commitment, TurnStatus::Completed)
+        .await
+        .unwrap();
+    assert_eq!(updated.turn_count, 3);
+    session.opened.live.close().await.unwrap();
 }
