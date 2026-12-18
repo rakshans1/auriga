@@ -20,6 +20,13 @@ Unix socket or stdio, or use the `auriga` CLI. See [the protocol reference](docs
 | opencode | ACP handshake and session creation verified with 1.17.11. Live turns remain unverified. [Driver notes](docs/acp.md) |
 | Gemini CLI | Experimental ACP adapter. Live use remains unverified. [Driver notes](docs/acp.md) |
 
+Claude Code and non-strict Codex sessions accept [image attachments](docs/protocol.md#image-input)
+through `input.images`. Strict Codex sessions and ACP drivers reject images.
+
+Use Auriga only with trusted local clients. The daemon reads each full JSON line before checking
+attachment limits. Providers may retain images in transcripts, and Auriga may record provider
+errors in [session events](docs/protocol.md#events).
+
 The workspace uses Unix APIs. macOS is the validation platform. Linux and other Unix platforms
 have no CI coverage yet, and Windows is unsupported. Live runs also require a supported provider
 CLI installed and signed in on the same machine.
@@ -56,9 +63,11 @@ replay missed events and then receive live updates. `session.get` includes curre
 
 Idle provider processes stop after five minutes by default and resume on the next turn. A daemon
 restart interrupts active turns and withdraws pending requests while preserving recorded events.
-If the provider cannot resume its native conversation, Auriga starts a fresh one with a summary
-when available and emits a `resume_lost` notice. Provider capabilities and policy behavior vary by
-driver. See [the protocol reference](docs/protocol.md) for details.
+
+In ordinary sessions, if the driver reports `resume_lost`, Auriga emits a notice and tries to start
+a fresh conversation with a summary of earlier turns when available.
+[Strict Codex sessions](docs/strict-codex.md) refuse to resume if Auriga cannot verify the original
+thread and its history. They never fall back to a fresh conversation.
 
 ## Local checks
 
