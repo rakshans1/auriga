@@ -5,6 +5,7 @@
 //! `Sess.live` is an async mutex around the running [`Live`]. Lock order when both are
 //! needed: take what you need from `rt`, drop it, then lock `live`.
 
+mod attachments;
 mod imports;
 mod strict;
 use crate::clock;
@@ -328,6 +329,10 @@ impl SessionManager {
             }
             return Ok(result);
         }
+        let input = match input {
+            Some(input) => Some(inner.prepare_input(&info, input).await?),
+            None => None,
+        };
         inner.store().insert_session(&info)?;
         inner.emit(
             &info.id,
@@ -337,7 +342,7 @@ impl SessionManager {
             },
         );
         let turn = match input {
-            Some(input) => Some(self.start_turn(&info.id, input).await?.turn),
+            Some(input) => Some(inner.clone().start_turn(&info.id, input, false).await?.turn),
             None => None,
         };
         Ok(SessionCreateResult {
@@ -392,11 +397,22 @@ impl SessionManager {
     }
 
     pub async fn start_turn(&self, id: &SessionId, input: Input) -> Result<TurnStartResult> {
+        let input = self.prepare_turn(id, input).await?;
         self.inner.clone().start_turn(id, input, false).await
     }
 
     pub async fn steer(&self, id: &SessionId, input: Input) -> Result<TurnStartResult> {
+        let input = self.prepare_turn(id, input).await?;
         self.inner.clone().start_turn(id, input, true).await
+    }
+
+    // Resolve files outside the writer/lifecycle locks. Admission below rechecks
+    // the current state and (for targeted steer) the expected turn after this await.
+    async fn prepare_turn(&self, id: &SessionId, input: Input) -> Result<Input> {
+        if input.images.is_empty() {
+            return Ok(input);
+        }
+        self.inner.prepare_input(&self.inner.info(id)?, input).await
     }
 
     /// Target an already running turn. Never falls through to a new send.
@@ -406,6 +422,7 @@ impl SessionManager {
         input: Input,
         expected: &TurnId,
     ) -> Result<TurnStartResult> {
+        let input = self.prepare_turn(id, input).await?;
         let inner = &self.inner;
         let sess = inner.sess(id)?;
         let _gate = sess.lifecycle.lock().await;
@@ -772,7 +789,8 @@ impl Inner {
         let now = clock::now();
         {
             let store = self.store();
-            store.insert_turn(&turn, id, &input, "queued", &now)?;
+            // The queue owns attachment snapshots. Never copy them into SQLite or replay.
+            store.insert_turn(&turn, id, &Input::text(&input.text), "queued", &now)?;
             let title: String = input.text.trim().chars().take(80).collect();
             if !title.is_empty() {
                 store.set_title_if_empty(id, title.lines().next().unwrap_or(&title))?;
@@ -800,7 +818,7 @@ impl Inner {
             &id,
             Some(&turn),
             EventBody::TurnStarted {
-                input: input.clone(),
+                input: Input::text(&input.text),
             },
         );
         let _ = self.store().set_turn_status(&turn, "running", None, None);

@@ -36,7 +36,7 @@ the Rust types disagree, the types win and this page is a bug.
 | `session.get` | `{session}` | `{session: SessionInfo, pending: Request[]}` | One session and its pending requests. |
 | `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. |
 | `session.fork` | `{session}` | – | Not implemented yet (`not_implemented`). |
-| `turn.start` | `{session, input: {text}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
+| `turn.start` | `{session, input: {text, images?}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
 | `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in; Codex: `turn/steer`). Starts a turn when idle. |
 | `turn.interrupt` | `{session}` | `{interrupted}` | Stops the running turn: pending requests are withdrawn, queued turns dropped, the CLI asked to stop; killed after 10 s if it does not. `false` when nothing ran. |
 | `request.respond` | `{request_id, decision, by?}` | `{request: Request}` | Answers a pending request. `by` names the answering client in the audit log. |
@@ -46,6 +46,27 @@ the Rust types disagree, the types win and this page is a bug.
 | `usage.get` | `{provider, account?}` | `{provider, account, limits?, reported_at?}` | Last-known usage windows (Claude reports them during turns; Codex during turns and in `providers.probe`). |
 | `stop_all` | – | `{stopped: SessionId[]}` | Interrupts every running turn and stops every CLI process. Sessions stay resumable. |
 | `daemon.status` | – | `DaemonStatus` | `version`, `protocol`, `pid`, `started_at`, `socket`, `data_dir`, `live_sessions`, `clients`, `cursor`. |
+
+### Image input
+
+Claude and non-strict Codex sessions accept optional `input.images` on create,
+start and steer. Each entry needs a matching `media_type` and exactly one of
+`data` (standard padded base64) or `path` (absolute). For example,
+`{"text":"Describe this","images":[{"media_type":"image/png","path":"/project/shot.png"}]}`.
+Older v1 daemons may silently ignore images. Upgrade the daemon before using this field.
+
+Use static PNG, JPEG, GIF or WebP, up to four images, 8192 pixels per axis,
+5 MiB per image and 10 MiB total before base64, including after conversion.
+The daemon reads regular files under the session cwd or absolute `policy.allow_dirs`
+roots. Choose these directories carefully. Filesystem root, traversal, symlinks and
+hard links are excluded. The daemon converts file pixels to PNG before queueing.
+Inline data retains its original metadata.
+
+Strict Codex sessions and ACP reject attachments. Invalid and unsupported inputs
+fail before admission. Auriga stores only text in turn input and `turn.started`
+replay. Providers receive inline images and may retain them in transcripts.
+Provider errors can also appear in recorded events. Use trusted local clients
+only. The daemon reads the full JSON line before checking attachment limits.
 
 ### Errors
 

@@ -153,8 +153,9 @@ impl Policy {
 pub struct Input {
     pub text: String,
     /// Images sent with the text, in order. Drivers that cannot carry images
-    /// fail the turn with `unsupported` instead of dropping them.
+    /// reject the input before admission. Strict sessions accept only text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("maxItems" = 4))]
     pub images: Vec<ImageInput>,
 }
 
@@ -173,15 +174,20 @@ impl Input {
     }
 }
 
-/// One image attached to an [`Input`]: base64 bytes, a local file path, or both.
+/// One image attached to an [`Input`]: exactly one of base64 data or a local file path.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[schemars(extend("oneOf" = [
+    {"required":["data"],"properties":{"data":{"type":"string","minLength":1},"path":{"type":"null"}}},
+    {"required":["path"],"properties":{"path":{"type":"string","pattern":"^/"},"data":{"type":"null"}}}
+]))]
 pub struct ImageInput {
     /// `image/jpeg`, `image/png`, `image/gif` or `image/webp`.
+    #[schemars(extend("enum" = ["image/jpeg", "image/png", "image/gif", "image/webp"]))]
     pub media_type: String,
     /// The image bytes, base64 (standard alphabet, padded).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<String>,
-    /// An absolute path to the image file on the machine the CLI runs on.
+    /// Absolute path under the session cwd or an absolute policy.allow_dirs entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }

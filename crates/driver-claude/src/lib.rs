@@ -218,6 +218,10 @@ fn startup_result_failure(message: &Value) -> Option<Failure> {
 
 #[async_trait]
 impl Driver for ClaudeDriver {
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     fn provider(&self) -> ProviderId {
         PROVIDER.into()
     }
@@ -374,31 +378,17 @@ pub fn user_message_with(text: &str, images: &[Value], uuid: &str) -> Value {
     })
 }
 
-/// A Messages-API `image` content block; a path-only image is read and encoded here.
+/// Only the session manager can resolve local paths.
 pub fn image_block(image: &ImageInput) -> Result<Value, Failure> {
-    use base64::Engine as _;
-    let data = match (&image.data, &image.path) {
-        (Some(d), _) => d.clone(),
-        (None, Some(p)) => {
-            let bytes = std::fs::read(p).map_err(|e| {
-                Failure::new(
-                    FailureClass::ProviderError,
-                    format!("cannot read image {p}: {e}"),
-                )
-            })?;
-            base64::engine::general_purpose::STANDARD.encode(bytes)
-        }
-        (None, None) => {
-            return Err(Failure::new(
-                FailureClass::ProviderError,
-                "image input has neither data nor path",
-            ));
-        }
-    };
-    Ok(json!({
+    auriga_core::images::validate_image(image)?;
+    Ok(inline_block(image))
+}
+
+fn inline_block(image: &ImageInput) -> Value {
+    json!({
         "type": "image",
-        "source": { "type": "base64", "media_type": image.media_type, "data": data },
-    }))
+        "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
+    })
 }
 
 struct ClaudeLive {
@@ -408,12 +398,18 @@ struct ClaudeLive {
 }
 
 impl ClaudeLive {
-    fn send_user(&mut self, input: &Input) -> Result<(), Failure> {
-        let images = input
-            .images
-            .iter()
-            .map(image_block)
-            .collect::<Result<Vec<_>, _>>()?;
+    async fn send_user(&mut self, input: &Input) -> Result<(), Failure> {
+        let images = if input.images.is_empty() {
+            Vec::new()
+        } else {
+            let input = input.clone();
+            tokio::task::spawn_blocking(move || {
+                auriga_core::images::validate_inline(&input)?;
+                Ok::<_, Failure>(input.images.iter().map(inline_block).collect())
+            })
+            .await
+            .map_err(|_| Failure::new(FailureClass::ProviderError, "image validation failed"))??
+        };
         let uuid = uuid::Uuid::new_v4().to_string();
         self.mapper
             .lock()
@@ -427,11 +423,11 @@ impl ClaudeLive {
 #[async_trait]
 impl Live for ClaudeLive {
     async fn start(&mut self, input: &Input) -> Result<(), Failure> {
-        self.send_user(input)
+        self.send_user(input).await
     }
 
     async fn steer(&mut self, input: &Input) -> Result<(), Failure> {
-        self.send_user(input)
+        self.send_user(input).await
     }
 
     async fn interrupt(&mut self) -> Result<(), Failure> {

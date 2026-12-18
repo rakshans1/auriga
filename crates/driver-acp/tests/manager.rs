@@ -1,6 +1,6 @@
 //! SessionManager end to end against the fake-acp binary.
 
-use auriga_core::{ManagerConfig, SessionManager};
+use auriga_core::{CoreError, ManagerConfig, SessionManager};
 use auriga_driver_acp::AcpDriver;
 use auriga_driver_acp::agents::plain;
 use auriga_protocol::rpc::*;
@@ -11,6 +11,10 @@ use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
 const PROVIDER: &str = "acp:fake";
+
+// One blue pixel.
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
 
 struct Harness {
     mgr: SessionManager,
@@ -470,14 +474,12 @@ async fn probe_and_steer() {
 #[tokio::test]
 async fn image_input_is_unsupported() {
     let h = harness().await;
-    let (id, mut rx) = h.session(PolicyMode::Ask, Some("fake-2")).await;
-    let mut seen = Vec::new();
-    let input = Input::text("hello").with_image(ImageInput::base64("image/png", "AAAA"));
-    h.mgr.start_turn(&id, input).await.unwrap();
-    let end = until(&mut rx, &mut seen, is_terminal).await;
-    assert_eq!(
-        terminal(&end),
-        (TurnStatus::Failed, Some(FailureClass::ProviderError))
-    );
-    assert!(!h.stdin().contains("session/prompt"));
+    let (id, _) = h.session(PolicyMode::Ask, Some("fake-2")).await;
+    let cursor = h.mgr.cursor();
+    let input = Input::text("hello").with_image(ImageInput::base64("image/png", PNG));
+    let err = h.mgr.start_turn(&id, input).await.unwrap_err();
+    assert!(matches!(err, CoreError::Failure(f) if f.class == FailureClass::ProviderError));
+    assert_eq!(h.mgr.cursor(), cursor);
+    assert_eq!(h.mgr.get_session(&id).unwrap().session.turns, 0);
+    assert!(h.stdin().is_empty());
 }

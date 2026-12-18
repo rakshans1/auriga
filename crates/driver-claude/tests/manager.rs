@@ -9,6 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
+// One blue pixel.
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+
 struct Harness {
     mgr: SessionManager,
     work: PathBuf,
@@ -594,9 +598,13 @@ async fn image_input_goes_out_as_base64_image_blocks() {
     let h = harness(&[]).await;
     let (id, mut rx) = h.session(PolicyMode::Ask).await;
     let file = h.work.join("shot.png");
-    std::fs::write(&file, b"PNGBYTES").unwrap();
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(PNG)
+        .unwrap();
+    std::fs::write(&file, bytes).unwrap();
     let input = Input::text("what is on screen")
-        .with_image(ImageInput::base64("image/jpeg", "AAAA"))
+        .with_image(ImageInput::base64("image/png", PNG))
         .with_image(ImageInput::path("image/png", file.display().to_string()));
     let mut seen = Vec::new();
     h.mgr.start_turn(&id, input).await.unwrap();
@@ -611,10 +619,45 @@ async fn image_input_goes_out_as_base64_image_blocks() {
     let content = &user["message"]["content"];
     assert_eq!(
         content[0],
-        serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"AAAA"}})
+        serde_json::json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}})
     );
-    // "PNGBYTES" in base64, read from the path.
-    assert_eq!(content[1]["source"]["data"], "UE5HQllURVM=");
+    assert!(
+        content[1]["source"]["data"]
+            .as_str()
+            .unwrap()
+            .starts_with("iVBORw0KGgo")
+    );
     assert_eq!(content[1]["source"]["media_type"], "image/png");
     assert_eq!(content[2]["text"], "what is on screen");
+    assert!(seen.iter().any(
+        |event| matches!(&event.body, EventBody::TurnStarted { input } if input.images.is_empty())
+    ));
+    assert!(
+        auriga_driver_claude::image_block(&ImageInput::path(
+            "image/png",
+            file.display().to_string()
+        ))
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn invalid_initial_image_leaves_no_session_or_events() {
+    let h = harness(&[]).await;
+    let cursor = h.mgr.cursor();
+    let params = serde_json::from_value(serde_json::json!({
+        "provider":"claude","cwd":h.work,
+        "input":{"text":"private","images":[{"media_type":"image/png","data":PNG,"path":h.work.join("private.png")}]}
+    })).unwrap();
+    let err = h.mgr.create_session(params).await.unwrap_err().to_string();
+    assert!(!err.contains("private") && !err.contains(PNG));
+    assert!(
+        h.mgr
+            .list_sessions(&SessionListParams::default())
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    assert_eq!(cursor, h.mgr.cursor());
+    assert!(!h.log.exists());
 }

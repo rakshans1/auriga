@@ -5,6 +5,7 @@ pub mod clock;
 pub mod driver;
 pub mod env;
 pub mod error;
+pub mod images;
 pub mod manager;
 pub mod policy;
 pub mod summary;

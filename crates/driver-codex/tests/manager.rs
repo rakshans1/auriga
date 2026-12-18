@@ -9,6 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
+// One blue pixel.
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+
 struct Harness {
     mgr: SessionManager,
     driver: Arc<CodexDriver>,
@@ -240,16 +244,44 @@ async fn steer_then_interrupt() {
     let h = harness().await;
     let (id, mut rx) = h.session(PolicyMode::Ask).await;
     let mut seen = Vec::new();
-    h.mgr.start_turn(&id, Input::text("slow")).await.unwrap();
+    let turn = h
+        .mgr
+        .start_turn(&id, Input::text("slow"))
+        .await
+        .unwrap()
+        .turn;
     until(&mut rx, &mut seen, |e| {
         matches!(e.body, EventBody::ItemDelta { .. })
     })
     .await;
-    h.mgr.steer(&id, Input::text("and blue")).await.unwrap();
+    let missing = Input::text("missing").with_image(ImageInput {
+        media_type: "image/png".into(),
+        ..Default::default()
+    });
+    assert!(auriga_driver_codex::turn_input(&missing).is_err());
+    assert!(h.mgr.steer_turn(&id, missing.clone(), &turn).await.is_err());
+    assert!(h.mgr.start_turn(&id, missing).await.is_err());
+    assert_eq!(h.mgr.get_session(&id).unwrap().session.turns, 1);
+    let steer = Input::text("and blue").with_image(ImageInput::base64("image/png", PNG));
+    assert!(
+        h.mgr
+            .steer_turn(&id, steer.clone(), &TurnId::from("stale"))
+            .await
+            .is_err()
+    );
+    assert!(!h.log().contains("turn/steer"));
+    assert_eq!(
+        h.mgr.steer_turn(&id, steer, &turn).await.unwrap().turn,
+        turn
+    );
     let (status, _) = terminal(&until(&mut rx, &mut seen, is_terminal).await);
     assert_eq!(status, TurnStatus::Completed);
     assert!(messages(&seen).contains(&"steered: and blue".to_string()));
-    assert!(h.log().contains("\"method\":\"turn/steer\""));
+    assert!(
+        h.log()
+            .lines()
+            .any(|line| line.contains("\"method\":\"turn/steer\"") && line.contains(PNG))
+    );
 
     h.mgr
         .start_turn(&id, Input::text("slow again"))
@@ -424,12 +456,10 @@ async fn probe_reads_account_and_limits() {
 }
 
 #[tokio::test]
-async fn image_input_goes_out_as_local_and_data_url_images() {
+async fn image_input_goes_out_as_data_url() {
     let h = harness().await;
     let (id, mut rx) = h.session(PolicyMode::Ask).await;
-    let input = Input::text("what is on screen")
-        .with_image(ImageInput::path("image/jpeg", "/tmp/frame.jpg"))
-        .with_image(ImageInput::base64("image/png", "AAAA"));
+    let input = Input::text("what is on screen").with_image(ImageInput::base64("image/png", PNG));
     let mut seen = Vec::new();
     h.mgr.start_turn(&id, input).await.unwrap();
     until(&mut rx, &mut seen, is_terminal).await;
@@ -443,8 +473,31 @@ async fn image_input_goes_out_as_local_and_data_url_images() {
         start["params"]["input"],
         serde_json::json!([
             {"type":"text","text":"what is on screen","text_elements":[]},
-            {"type":"localImage","path":"/tmp/frame.jpg"},
-            {"type":"image","url":"data:image/png;base64,AAAA"}
+            {"type":"image","url":format!("data:image/png;base64,{PNG}")}
         ])
     );
+}
+
+#[tokio::test]
+async fn rejected_attachment_leaves_no_turn_or_replay() {
+    let h = harness().await;
+    let (id, _) = h.session(PolicyMode::Ask).await;
+    let cursor = h.mgr.cursor();
+    for image in [
+        ImageInput::base64("image/png", ""),
+        ImageInput::base64("image/png", "not base64"),
+        ImageInput::base64("image/jpeg", PNG),
+        ImageInput::path("image/png", "/tmp/frame.png"),
+    ] {
+        let input = Input::text("private")
+            .with_image(ImageInput::base64("image/png", PNG))
+            .with_image(image);
+        assert!(auriga_driver_codex::turn_input(&input).is_err());
+        assert!(h.mgr.start_turn(&id, input).await.is_err());
+    }
+    let session = h.mgr.get_session(&id).unwrap().session;
+    assert_eq!(session.turns, 0);
+    assert!(session.title.is_none());
+    assert_eq!(h.mgr.cursor(), cursor);
+    assert!(h.log().is_empty());
 }
