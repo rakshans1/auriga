@@ -27,9 +27,11 @@ fn owner_in(processes: &str, native: &str) -> Option<u32> {
         let words: Vec<&str> = words.collect();
         // The CLI itself, or a runtime or shell that runs it. Not a tool that was given the same words, such as grep.
         // A path may hold spaces, so any of the first words counts: too many is safe here, too few is not.
+        // The program file may be named after its version, in a folder with the CLI's name.
         let runs_it = |w: &&str| {
-            let name = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
-            name.starts_with("claude") || ["node", "bun", "cli.js"].contains(&name.as_str())
+            let path = w.to_ascii_lowercase();
+            let name = path.rsplit('/').next().unwrap_or(&path);
+            path.contains("claude") || ["node", "bun", "cli.js"].contains(&name)
         };
         if !words.iter().take(OWNER_NAME_WORDS).any(runs_it) {
             return None;
@@ -245,6 +247,8 @@ mod tests {
             ),
             format!("claude --session-id {id}"),
             format!("node /opt/lib/cli.js --resume {id}"),
+            format!("/opt/claude/versions/2.1.9 --resume {id}"),
+            format!("/opt/bin/.claude-wrapped --resume {id}"),
             format!("/Users/a b/My Apps/claude --resume {id}"),
         ] {
             assert_eq!(owner(&args), Some(42), "{args}");
