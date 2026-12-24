@@ -10,7 +10,7 @@ undocumented, so the synthetic fixtures are pinned to a CLI version.
 ```
 claude -p [--add-dir D…] [--disallowedTools WebFetch WebSearch]
   --input-format stream-json --output-format stream-json --verbose --include-partial-messages
-  --permission-prompt-tool stdio --permission-mode <default|acceptEdits|auto>
+  --permission-prompt-tool stdio --permission-mode <default|acceptEdits|auto, or the policy's claude_permission_mode>
   [--settings '{"permissions":{"ask":["Bash(git push:*)",…]}}'] [--model M] [--effort E] [--resume ID]
 ```
 

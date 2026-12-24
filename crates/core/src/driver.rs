@@ -111,6 +111,11 @@ pub enum DriverEvent {
 
 #[async_trait]
 pub trait Driver: Send + Sync {
+    /// Opt in to validated inline images on non-strict sessions.
+    fn supports_images(&self) -> bool {
+        false
+    }
+
     fn provider(&self) -> ProviderId;
 
     /// Is the CLI installed, where, which version. `path` is the login-shell PATH.

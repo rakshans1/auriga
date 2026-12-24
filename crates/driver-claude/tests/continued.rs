@@ -9,8 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::Receiver;
 
-const NATIVE: &str = "11111111-2222-4333-8444-555555555555";
-
 async fn manager(dir: &Path, env: &[(&str, &str)], idle: Duration) -> SessionManager {
     let mut cfg = ManagerConfig::new(dir.join("data"));
     cfg.path = Some("/usr/bin:/bin".into());
@@ -68,6 +66,7 @@ const LONG: Duration = Duration::from_secs(300);
 
 #[tokio::test]
 async fn continues_the_same_native_session_across_a_restart_and_releases_it() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000001";
     let dir = tempfile::tempdir().unwrap();
     let m = manager(dir.path(), &[], LONG).await;
     let s = m
@@ -106,8 +105,104 @@ async fn continues_the_same_native_session_across_a_restart_and_releases_it() {
     assert_ne!(next.session.id, s.id);
 }
 
+/// The mode the session had before it moved is an explicit setting: it reaches the CLI unchanged, auriga
+/// asks nothing of its own and answers nothing, and a restarted daemon still knows it.
+#[tokio::test]
+async fn claudes_own_permission_mode_is_kept_across_a_restart() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000002";
+    for (mode, name) in [
+        (ClaudePermissionMode::BypassPermissions, "bypassPermissions"),
+        (ClaudePermissionMode::Default, "default"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = params(dir.path(), NATIVE);
+        p.policy.mode = PolicyMode::Full;
+        p.policy.claude_permission_mode = Some(mode);
+        let m = manager(dir.path(), &[], LONG).await;
+        assert!(
+            m.capabilities()
+                .iter()
+                .any(|c| c == "claude.permission_mode.v1")
+        );
+        let s = m.create_session(p).await.unwrap().session;
+        // What the CLI asks although the mode decides is for a person, also in the full mode.
+        let mut rx = events(&m, &s.id);
+        m.start_turn(&s.id, Input::text("approve")).await.unwrap();
+        until(&mut rx, |b| {
+            matches!(
+                b,
+                EventBody::SessionState {
+                    state: SessionState::NeedsYou,
+                    ..
+                }
+            )
+        })
+        .await;
+        m.shutdown().await;
+        drop(m);
+
+        std::fs::remove_file(dir.path().join("argv")).unwrap();
+        let m = manager(dir.path(), &[], LONG).await;
+        let mut rx = events(&m, &s.id);
+        m.start_turn(&s.id, Input::text("two")).await.unwrap();
+        until(&mut rx, terminal).await;
+        until(&mut rx, terminal).await;
+        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+        assert!(
+            argv.contains(&format!("--permission-mode\n{name}\n")),
+            "{argv}"
+        );
+        assert!(!argv.contains("--settings"), "{argv}");
+        m.shutdown().await;
+    }
+}
+
+/// The process of a daemon that died can outlive it. Nothing else starts on the session until it is gone.
+#[tokio::test]
+async fn another_process_on_the_session_is_never_joined() {
+    const ID: &str = "11111111-2222-4333-8444-0000000000aa";
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), &[], LONG).await;
+    let s = m
+        .create_session(params(dir.path(), ID))
+        .await
+        .unwrap()
+        .session;
+    m.shutdown().await;
+    drop(m);
+    std::fs::remove_file(dir.path().join("argv")).unwrap();
+    let mut other = tokio::process::Command::new("/bin/sh")
+        .args(["-c", "read _; :", "claude", "--resume", ID])
+        .stdin(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let m = manager(dir.path(), &[], LONG).await;
+    let mut rx = events(&m, &s.id);
+    m.start_turn(&s.id, Input::text("one")).await.unwrap();
+    let failed = until(&mut rx, terminal).await;
+    assert!(
+        matches!(&failed.body, EventBody::TurnTerminal { failure: Some(f), .. } if f.message.contains("still has this session open")),
+        "{failed:?}"
+    );
+    assert!(m.create_session(params(dir.path(), ID)).await.is_err());
+    // Nothing was started, not even for a moment.
+    assert!(!dir.path().join("argv").exists());
+
+    other.kill().await.unwrap();
+    m.start_turn(&s.id, Input::text("two")).await.unwrap();
+    let done = until(&mut rx, terminal).await;
+    assert!(
+        matches!(&done.body, EventBody::TurnTerminal { failure: None, .. }),
+        "{done:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_lost_session_is_an_error_and_never_a_fresh_one() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000003";
     let dir = tempfile::tempdir().unwrap();
     let m = manager(dir.path(), &[], LONG).await;
     let s = m
@@ -150,6 +245,7 @@ async fn a_lost_session_is_an_error_and_never_a_fresh_one() {
 
 #[tokio::test]
 async fn another_native_id_stops_the_cli() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000004";
     let dir = tempfile::tempdir().unwrap();
     let m = manager(dir.path(), &[("FAKE_CLAUDE_OTHER_ID", "1")], LONG).await;
     let s = m
@@ -171,6 +267,7 @@ async fn another_native_id_stops_the_cli() {
 
 #[tokio::test]
 async fn background_work_keeps_the_process_and_its_own_turn_is_recorded() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000005";
     let dir = tempfile::tempdir().unwrap();
     // Far shorter than the 400 ms the task takes.
     let m = manager(dir.path(), &[], Duration::from_millis(60)).await;

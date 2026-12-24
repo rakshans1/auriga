@@ -100,7 +100,10 @@ pub fn session_args(spec: &SessionSpec) -> Vec<String> {
     a.extend(base_args().into_iter().skip(1));
     a.extend([
         "--permission-mode".into(),
-        permission_mode(spec.policy.mode).into(),
+        spec.policy
+            .claude_permission_mode
+            .map_or(permission_mode(spec.policy.mode), |m| m.as_str())
+            .into(),
     ]);
     if !spec.policy.always_ask.is_empty() {
         let ask: Vec<String> = spec
@@ -218,6 +221,10 @@ fn startup_result_failure(message: &Value) -> Option<Failure> {
 
 #[async_trait]
 impl Driver for ClaudeDriver {
+    fn supports_images(&self) -> bool {
+        true
+    }
+
     fn provider(&self) -> ProviderId {
         PROVIDER.into()
     }
@@ -362,12 +369,32 @@ pub fn probe_from_initialize(resp: &Value, account: AccountId) -> Probe {
 
 /// The user message line for a turn.
 pub fn user_message(text: &str, uuid: &str) -> Value {
+    user_message_with(text, &[], uuid)
+}
+
+/// A stream-json user message: one `image` block per attachment (base64), then the text.
+pub fn user_message_with(text: &str, images: &[Value], uuid: &str) -> Value {
+    let mut content: Vec<Value> = images.to_vec();
+    content.push(json!({ "type": "text", "text": text }));
     json!({
         "type": "user",
         "session_id": "",
-        "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+        "message": { "role": "user", "content": content },
         "parent_tool_use_id": null,
         "uuid": uuid,
+    })
+}
+
+/// Only the session manager can resolve local paths.
+pub fn image_block(image: &ImageInput) -> Result<Value, Failure> {
+    auriga_core::images::validate_image(image)?;
+    Ok(inline_block(image))
+}
+
+fn inline_block(image: &ImageInput) -> Value {
+    json!({
+        "type": "image",
+        "source": { "type": "base64", "media_type": image.media_type, "data": image.data },
     })
 }
 
@@ -378,24 +405,36 @@ struct ClaudeLive {
 }
 
 impl ClaudeLive {
-    fn send_user(&mut self, input: &Input, steer: bool) -> Result<(), Failure> {
+    async fn send_user(&mut self, input: &Input, steer: bool) -> Result<(), Failure> {
+        let images = if input.images.is_empty() {
+            Vec::new()
+        } else {
+            let input = input.clone();
+            tokio::task::spawn_blocking(move || {
+                auriga_core::images::validate_inline(&input)?;
+                Ok::<_, Failure>(input.images.iter().map(inline_block).collect())
+            })
+            .await
+            .map_err(|_| Failure::new(FailureClass::ProviderError, "image validation failed"))??
+        };
         let uuid = uuid::Uuid::new_v4().to_string();
         self.mapper
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sent_user(uuid.clone(), steer);
-        self.proc.send(&user_message(&input.text, &uuid))
+        self.proc
+            .send(&user_message_with(&input.text, &images, &uuid))
     }
 }
 
 #[async_trait]
 impl Live for ClaudeLive {
     async fn start(&mut self, input: &Input) -> Result<(), Failure> {
-        self.send_user(input, false)
+        self.send_user(input, false).await
     }
 
     async fn steer(&mut self, input: &Input) -> Result<(), Failure> {
-        self.send_user(input, true)
+        self.send_user(input, true).await
     }
 
     async fn interrupt(&mut self) -> Result<(), Failure> {

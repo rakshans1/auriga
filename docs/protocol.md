@@ -36,7 +36,7 @@ the Rust types disagree, the types win and this page is a bug.
 | `session.get` | `{session}` | `{session: SessionInfo, pending: Request[]}` | One session and its pending requests. |
 | `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. A continued session refuses while anything runs, and answers only once the process is gone. |
 | `session.fork` | `{session}` | – | Not implemented yet (`not_implemented`). |
-| `turn.start` | `{session, input: {text}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
+| `turn.start` | `{session, input: {text, images?}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
 | `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in; Codex: `turn/steer`). Starts a turn when idle. |
 | `turn.interrupt` | `{session}` | `{interrupted}` | Stops the running turn: pending requests are withdrawn, queued turns dropped, the CLI asked to stop; killed after 10 s if it does not. `false` when nothing ran. |
 | `request.respond` | `{request_id, decision, by?}` | `{request: Request}` | Answers a pending request. `by` names the answering client in the audit log. |
@@ -46,6 +46,27 @@ the Rust types disagree, the types win and this page is a bug.
 | `usage.get` | `{provider, account?}` | `{provider, account, limits?, reported_at?}` | Last-known usage windows (Claude reports them during turns; Codex during turns and in `providers.probe`). |
 | `stop_all` | – | `{stopped: SessionId[]}` | Interrupts every running turn and stops every CLI process. Sessions stay resumable. |
 | `daemon.status` | – | `DaemonStatus` | `version`, `protocol`, `pid`, `started_at`, `socket`, `data_dir`, `live_sessions`, `clients`, `cursor`. |
+
+### Image input
+
+Claude and non-strict Codex sessions accept optional `input.images` on create,
+start and steer. Each entry needs a matching `media_type` and exactly one of
+`data` (standard padded base64) or `path` (absolute). For example,
+`{"text":"Describe this","images":[{"media_type":"image/png","path":"/project/shot.png"}]}`.
+Older v1 daemons may silently ignore images. Upgrade the daemon before using this field.
+
+Use static PNG, JPEG, GIF or WebP, up to four images, 8192 pixels per axis,
+5 MiB per image and 10 MiB total before base64, including after conversion.
+The daemon reads regular files under the session cwd or absolute `policy.allow_dirs`
+roots. Choose these directories carefully. Filesystem root, traversal, symlinks and
+hard links are excluded. The daemon converts file pixels to PNG before queueing.
+Inline data retains its original metadata.
+
+Strict Codex sessions and ACP reject attachments. Invalid and unsupported inputs
+fail before admission. Auriga stores only text in turn input and `turn.started`
+replay. Providers receive inline images and may retain them in transcripts.
+Provider errors can also appear in recorded events. Use trusted local clients
+only. The daemon reads the full JSON line before checking attachment limits.
 
 ### Errors
 
@@ -91,8 +112,9 @@ Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to
 
 `session.create {resume: "<native id>"}` continues a session that auriga did not create, such as a chat
 from the provider's own terminal UI. `daemon.status.capabilities` lists `claude.continue.v1` when the
-daemon supports it. **The caller must first stop every other process that has the session open.** Auriga
-cannot see one, and two writers damage the history.
+daemon supports it. **The caller must first stop every other process that has the session open.** Two
+writers damage the history. Auriga looks too, before it starts a CLI on the session: while another process
+names the session in its arguments, the call or the turn fails. It cannot see one that does not name it.
 
 - The CLI is opened first. If the resume fails, the call fails and no session is recorded.
 - The native id never changes. Where another session would start fresh with a summary (`resume_lost`),
@@ -135,6 +157,11 @@ The session state has five possible values.
 - `always_ask`: command prefixes that are always asked, whatever the mode. auriga adds `git push`,
   `gh pr create`, `gh pr merge`, `gh release create`, `gh issue create`, `npm publish`,
   `cargo publish`. Claude gets them as `--settings {"permissions":{"ask":["Bash(git push:*)",…]}}`.
+- `claude_permission_mode` (Claude only, `claude.permission_mode.v1` in `daemon.status.capabilities`):
+  `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` or `bypassPermissions`. The CLI runs in exactly that
+  mode, in place of `mode`. auriga then adds no `always_ask` defaults and answers nothing by itself:
+  Claude's rules and hooks decide what is asked, and a person answers it. For a session that comes from
+  Claude's own UI and should ask neither more nor less than there. It is kept for resumes.
 - `allow_dirs` → `--add-dir`. `network: false` → `--disallowedTools WebFetch WebSearch`.
 - `allow_api_keys: false` (default) strips `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, `XAI_API_KEY`, … and any `*_API_KEY` from the CLI's environment, so it runs on the

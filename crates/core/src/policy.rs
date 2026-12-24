@@ -19,9 +19,13 @@ pub const DEFAULT_ALWAYS_ASK: &[&str] = &[
     "cargo publish",
 ];
 
-/// The policy with auriga's default `always_ask` prefixes merged in.
+/// The policy with auriga's default `always_ask` prefixes merged in, unless the session runs in
+/// one of Claude's own permission modes.
 pub fn effective(policy: &Policy) -> Policy {
     let mut p = policy.clone();
+    if p.claude_permission_mode.is_some() {
+        return p;
+    }
     for d in DEFAULT_ALWAYS_ASK {
         if !p.always_ask.iter().any(|a| a == d) {
             p.always_ask.push((*d).to_owned());
@@ -69,6 +73,10 @@ pub fn auto_decision(policy: &Policy, ask: &Ask, cwd: &Path) -> Option<Decision>
     let Ask::Approval(a) = ask else {
         return None; // questions always go to a person
     };
+    // Claude asked although its own mode decides: one of its rules or hooks wants a person.
+    if policy.claude_permission_mode.is_some() {
+        return None;
+    }
     if let Some(cmd) = a.input.get("command").and_then(|c| c.as_str())
         && matches_always_ask(policy, cmd)
     {
@@ -162,6 +170,18 @@ mod tests {
         assert_eq!(auto_decision(&p, &ok, cwd), Some(Decision::Allow));
         let push = approval(ApprovalKind::Command, json!({"command": "git push"}));
         assert_eq!(auto_decision(&p, &push, cwd), None);
+    }
+
+    #[test]
+    fn claudes_own_mode_adds_nothing_and_answers_nothing() {
+        let mut p = Policy::with_mode(PolicyMode::Full);
+        p.claude_permission_mode = Some(auriga_protocol::ClaudePermissionMode::BypassPermissions);
+        let p = effective(&p);
+        assert!(p.always_ask.is_empty());
+        for kind in [ApprovalKind::Command, ApprovalKind::File] {
+            let ask = approval(kind, json!({"command": "ls", "file_path": "/w/a"}));
+            assert_eq!(auto_decision(&p, &ask, Path::new("/w")), None);
+        }
     }
 
     #[test]

@@ -313,6 +313,7 @@ fn args_map_policy() {
             allow_dirs: vec!["/extra".into()],
             network: false,
             always_ask: vec![],
+            claude_permission_mode: None,
             allow_api_keys: false,
         }),
         account: rpc::Account {
@@ -323,6 +324,13 @@ fn args_map_policy() {
         resume: Some("abc".into()),
         env: Default::default(),
     };
+    let mut own = spec.clone();
+    own.policy = Policy::with_mode(PolicyMode::Ask);
+    own.policy.claude_permission_mode = Some(ClaudePermissionMode::BypassPermissions);
+    own.policy = auriga_core::policy::effective(&own.policy);
+    let j = session_args(&own).join(" ");
+    assert!(j.contains("--permission-mode bypassPermissions") && !j.contains("--settings"));
+
     let a = session_args(&spec);
     let j = a.join(" ");
     assert!(j.starts_with(

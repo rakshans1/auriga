@@ -12,6 +12,58 @@ fn valid_native_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
+/// How long another process that has the session open may take to end: one of a daemon that died
+/// finishes its turn first.
+const OWNER_GRACE: Duration = Duration::from_secs(5);
+
+/// The pid of a process, in `ps -o pid=,args=` lines, that was started on this native session.
+fn owner_in(processes: &str, native: &str) -> Option<u32> {
+    processes.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        let pid = words.next()?.parse().ok()?;
+        let words: Vec<&str> = words.collect();
+        // A fork only reads the session and writes its own.
+        if words.contains(&"--fork-session") {
+            return None;
+        }
+        let flags = ["--resume", "-r", "--session-id"];
+        let named = words
+            .windows(2)
+            .any(|w| flags.contains(&w[0]) && w[1].eq_ignore_ascii_case(native))
+            || words.iter().any(|w| {
+                w.split_once('=')
+                    .is_some_and(|(f, id)| flags.contains(&f) && id.eq_ignore_ascii_case(native))
+            });
+        named.then_some(pid)
+    })
+}
+
+/// Two processes on one native session damage its history. Proves that none has it: the caller
+/// may have missed one, and the process of a daemon that died can outlive it.
+async fn no_other_owner(native: &str) -> std::result::Result<(), Failure> {
+    let deadline = tokio::time::Instant::now() + OWNER_GRACE;
+    loop {
+        let listed = tokio::process::Command::new("/bin/ps")
+            .args(["-axww", "-o", "pid=,args="])
+            .kill_on_drop(true)
+            .output()
+            .await;
+        let why = match listed {
+            Ok(o) if o.status.success() => {
+                match owner_in(&String::from_utf8_lossy(&o.stdout), native) {
+                    None => return Ok(()),
+                    Some(pid) => format!("process {pid} still has this session open"),
+                }
+            }
+            _ => "the running processes could not be listed".into(),
+        };
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Failure::new(FailureClass::ProviderError, why));
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 impl SessionManager {
     pub(super) async fn continue_session(
         &self,
@@ -38,6 +90,10 @@ impl SessionManager {
         let mut info = self.new_session(p)?;
         info.native_id = Some(native.clone());
         info.continued = true;
+        let input = match input {
+            Some(input) => Some(inner.prepare_input(&info, input).await?),
+            None => None,
+        };
         {
             let _one = inner.continuing.lock().await;
             if let Some(open) = inner.store().open_native(&info.provider, &native)? {
@@ -45,6 +101,7 @@ impl SessionManager {
                     "{native} is already open as {open}"
                 )));
             }
+            no_other_owner(&native).await?;
             // Prove the resume before anything is recorded. A failure leaves no session behind.
             inner.make_room(&info.id).await;
             let opened = driver
@@ -68,7 +125,7 @@ impl SessionManager {
             inner.install(&sess, &mut live, opened);
         }
         let turn = match input {
-            Some(input) => Some(self.start_turn(&info.id, input).await?.turn),
+            Some(input) => Some(inner.clone().start_turn(&info.id, input, false).await?.turn),
             None => None,
         };
         Ok(SessionCreateResult {
@@ -79,6 +136,14 @@ impl SessionManager {
 }
 
 impl Inner {
+    /// Before a continued session gets a process again.
+    pub(super) async fn sole_owner(&self, info: &SessionInfo) -> std::result::Result<(), Failure> {
+        match &info.native_id {
+            Some(native) if info.continued => no_other_owner(native).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Record a turn the CLI began by itself. Its input is empty.
     pub(super) fn adopt_turn(&self, sess: &Arc<Sess>) {
         let turn: TurnId = clock::new_id("turn").into();
@@ -146,5 +211,34 @@ impl Inner {
         }
         self.transition(&sess.id, SessionState::Ended, None)?;
         self.info(&sess.id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_owner_is_a_process_started_on_the_session() {
+        let id = "11111111-2222-4333-8444-555555555555";
+        let owner = |args: &str| owner_in(&format!("  1 /sbin/launchd\n 42 {args}\n"), id);
+        for args in [
+            format!("claude --resume {id}"),
+            format!(
+                "/opt/bin/claude -p --model m --resume={}",
+                id.to_uppercase()
+            ),
+            format!("claude --session-id {id}"),
+        ] {
+            assert_eq!(owner(&args), Some(42), "{args}");
+        }
+        for args in [
+            "claude --resume 99999999-2222-4333-8444-555555555555".to_string(),
+            format!("claude -p tell me about {id}"),
+            format!("claude --resume {id} --fork-session"),
+            "claude --resume".to_string(),
+        ] {
+            assert_eq!(owner(&args), None, "{args}");
+        }
     }
 }

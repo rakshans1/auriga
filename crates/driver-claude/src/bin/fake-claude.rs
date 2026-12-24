@@ -330,8 +330,10 @@ fn main() {
                 f.control(&m);
             }
             Some("user") => {
-                let text = m["message"]["content"][0]["text"]
-                    .as_str()
+                let text = m["message"]["content"]
+                    .as_array()
+                    .and_then(|c| c.iter().find(|b| b["type"] == "text"))
+                    .and_then(|b| b["text"].as_str())
                     .unwrap_or_default()
                     .to_owned();
                 let uuid = m["uuid"].as_str().unwrap_or_default().to_owned();

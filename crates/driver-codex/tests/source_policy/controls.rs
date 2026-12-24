@@ -67,7 +67,13 @@ fn steer_requires_the_active_turn_and_commits_both_inputs_once() {
             .unwrap()
             .session
             .id;
+        let image = Input::text("private").with_image(ImageInput::base64("image/png", "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"));
+        let cursor = m.cursor();
+        assert!(m.start_turn(&id, image.clone()).await.is_err());
+        assert_eq!(m.cursor(), cursor);
+        assert!(c.calls("turn/start").is_empty());
         let (turn, rx) = active(&m, &id).await;
+        assert!(m.steer_turn(&id, image, &turn).await.is_err());
         assert_eq!(
             m.get_session(&id).unwrap().session.active_turn_id.as_ref(),
             Some(&turn)

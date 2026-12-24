@@ -141,6 +141,18 @@
       ],
       "type": "string"
     },
+    "ClaudePermissionMode": {
+      "description": "Claude Code's own permission modes, by its names.",
+      "enum": [
+        "default",
+        "acceptEdits",
+        "plan",
+        "auto",
+        "dontAsk",
+        "bypassPermissions"
+      ],
+      "type": "string"
+    },
     "CodexSourcePolicy": {
       "description": "Verified native permission profile for a strict Codex session.",
       "enum": [
@@ -1043,6 +1055,69 @@
       ],
       "type": "object"
     },
+    "ImageInput": {
+      "description": "One image attached to an [`Input`]: exactly one of base64 data or a local file path.",
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "minLength": 1,
+              "type": "string"
+            },
+            "path": {
+              "type": "null"
+            }
+          },
+          "required": [
+            "data"
+          ]
+        },
+        {
+          "properties": {
+            "data": {
+              "type": "null"
+            },
+            "path": {
+              "pattern": "^/",
+              "type": "string"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      ],
+      "properties": {
+        "data": {
+          "description": "The image bytes, base64 (standard alphabet, padded).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "media_type": {
+          "description": "`image/jpeg`, `image/png`, `image/gif` or `image/webp`.",
+          "enum": [
+            "image/jpeg",
+            "image/png",
+            "image/gif",
+            "image/webp"
+          ],
+          "type": "string"
+        },
+        "path": {
+          "description": "Absolute path under the session cwd or an absolute policy.allow_dirs entry.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "media_type"
+      ],
+      "type": "object"
+    },
     "ImportRef": {
       "additionalProperties": false,
       "properties": {
@@ -1093,6 +1168,14 @@
     "Input": {
       "description": "What the user sends into a turn.",
       "properties": {
+        "images": {
+          "description": "Images sent with the text, in order. Drivers that cannot carry images\nreject the input before admission. Strict sessions accept only text.",
+          "items": {
+            "$ref": "#/$defs/ImageInput"
+          },
+          "maxItems": 4,
+          "type": "array"
+        },
         "text": {
           "type": "string"
         }
@@ -1766,6 +1849,17 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "claude_permission_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaudePermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Claude only. Run in exactly this mode of Claude's own, in place of `mode`: auriga adds no\n`always_ask` defaults and answers nothing by itself. Claude's modes, its allow, ask and deny\nrules and its hooks decide what is asked, and whatever it asks waits for a person."
         },
         "mode": {
           "$ref": "#/$defs/PolicyMode",
