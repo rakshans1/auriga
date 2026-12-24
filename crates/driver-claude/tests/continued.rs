@@ -181,12 +181,14 @@ async fn another_process_on_the_session_is_never_joined() {
 
     let m = manager(dir.path(), &[], LONG).await;
     let mut rx = events(&m, &s.id);
-    m.start_turn(&s.id, Input::text("one")).await.unwrap();
-    let failed = until(&mut rx, terminal).await;
+    let refused = m.start_turn(&s.id, Input::text("one")).await.unwrap_err();
     assert!(
-        matches!(&failed.body, EventBody::TurnTerminal { failure: Some(f), .. } if f.message.contains("still has this session open")),
-        "{failed:?}"
+        refused.to_string().contains("still has this session open"),
+        "{refused}"
     );
+    // The caller still has its message: nothing here says it was taken.
+    let info = m.get_session(&s.id).unwrap().session;
+    assert!(info.turns == 0 && !info.live && info.state != SessionState::Working);
     assert!(m.create_session(params(dir.path(), ID)).await.is_err());
     // Nothing was started, not even for a moment.
     assert!(!dir.path().join("argv").exists());
@@ -213,15 +215,13 @@ async fn a_lost_session_is_an_error_and_never_a_fresh_one() {
     m.shutdown().await;
     drop(m);
     let m = manager(dir.path(), &[("FAKE_CLAUDE_LOSE_RESUME", "1")], LONG).await;
-    let mut rx = events(&m, &s.id);
-    m.start_turn(&s.id, Input::text("hello")).await.unwrap();
-    let end = until(&mut rx, terminal).await;
-    let EventBody::TurnTerminal { failure, .. } = end.body else {
-        unreachable!()
-    };
-    assert_eq!(failure.unwrap().class, FailureClass::ResumeLost);
+    let refused = m.start_turn(&s.id, Input::text("hello")).await.unwrap_err();
+    assert!(
+        matches!(&refused, CoreError::Failure(f) if f.class == FailureClass::ResumeLost),
+        "{refused}"
+    );
     let info = m.get_session(&s.id).unwrap().session;
-    assert!(!info.live && info.native_id.as_deref() == Some(NATIVE));
+    assert!(!info.live && info.turns == 0 && info.native_id.as_deref() == Some(NATIVE));
     // Never reached claude, and a create that cannot resume leaves nothing behind.
     assert!(
         !dir.path().join("stdin").exists() || {

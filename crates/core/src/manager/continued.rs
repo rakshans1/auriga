@@ -16,12 +16,24 @@ fn valid_native_id(id: &str) -> bool {
 /// finishes its turn first.
 const OWNER_GRACE: Duration = Duration::from_secs(5);
 
+/// How far into its arguments a CLI's own name is looked for.
+const OWNER_NAME_WORDS: usize = 8;
+
 /// The pid of a process, in `ps -o pid=,args=` lines, that was started on this native session.
 fn owner_in(processes: &str, native: &str) -> Option<u32> {
     processes.lines().find_map(|line| {
         let mut words = line.split_whitespace();
         let pid = words.next()?.parse().ok()?;
         let words: Vec<&str> = words.collect();
+        // The CLI itself, or a runtime or shell that runs it. Not a tool that was given the same words, such as grep.
+        // A path may hold spaces, so any of the first words counts: too many is safe here, too few is not.
+        let runs_it = |w: &&str| {
+            let name = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
+            name.starts_with("claude") || ["node", "bun", "cli.js"].contains(&name.as_str())
+        };
+        if !words.iter().take(OWNER_NAME_WORDS).any(runs_it) {
+            return None;
+        }
         // A fork only reads the session and writes its own.
         if words.contains(&"--fork-session") {
             return None;
@@ -232,6 +244,8 @@ mod tests {
                 id.to_uppercase()
             ),
             format!("claude --session-id {id}"),
+            format!("node /opt/lib/cli.js --resume {id}"),
+            format!("/Users/a b/My Apps/claude --resume {id}"),
         ] {
             assert_eq!(owner(&args), Some(42), "{args}");
         }
@@ -240,6 +254,8 @@ mod tests {
             format!("claude -p tell me about {id}"),
             format!("claude --resume {id} --fork-session"),
             "claude --resume".to_string(),
+            format!("grep -r {id} notes"),
+            format!("other-cli --resume {id}"),
         ] {
             assert_eq!(owner(&args), None, "{args}");
         }

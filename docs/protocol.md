@@ -114,11 +114,13 @@ Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to
 from the provider's own terminal UI. `daemon.status.capabilities` lists `claude.continue.v1` when the
 daemon supports it. **The caller must first stop every other process that has the session open.** Two
 writers damage the history. Auriga looks too, before it starts a CLI on the session: while another process
-names the session in its arguments, the call or the turn fails. It cannot see one that does not name it.
+names the session in its arguments, the call fails. It cannot see one that does not name it.
 
 - The CLI is opened first. If the resume fails, the call fails and no session is recorded.
 - The native id never changes. Where another session would start fresh with a summary (`resume_lost`),
-  a continued one fails its turn and keeps the id.
+  a continued one fails and keeps the id.
+- A message that needs a new process is recorded only once that process is open. When it cannot be opened,
+  `turn.start` and `turn.steer` return the failure and there is no turn: the message was not taken.
 - One native id can be open in only one session (`invalid_state` otherwise).
 - Earlier history is not imported. The event log starts at the point of continuation.
 - Its process is never stopped for being idle or to make room, because work the CLI scheduled for later

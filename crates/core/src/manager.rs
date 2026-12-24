@@ -841,6 +841,12 @@ impl Inner {
             }
         }
         let turn: TurnId = clock::new_id("turn").into();
+        // Nothing of this message is recorded unless a process can take it: the caller still has it then.
+        if info.continued && sess.rt().current.is_none() {
+            self.ensure_live(&sess, &turn)
+                .await
+                .map_err(CoreError::Failure)?;
+        }
         let now = clock::now();
         {
             let store = self.store();
