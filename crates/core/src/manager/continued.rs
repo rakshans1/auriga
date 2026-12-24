@@ -43,13 +43,16 @@ fn owner_in(processes: &str, native: &str) -> Option<u32> {
 async fn no_other_owner(native: &str) -> std::result::Result<(), Failure> {
     let deadline = tokio::time::Instant::now() + OWNER_GRACE;
     loop {
-        let listed = tokio::process::Command::new("/bin/ps")
-            .args(["-axww", "-o", "pid=,args="])
-            .kill_on_drop(true)
-            .output()
-            .await;
+        // Not tokio's process: that needs SIGCHLD, which a daemon started with blocked signals never gets.
+        let listed = tokio::task::spawn_blocking(|| {
+            std::process::Command::new("/bin/ps")
+                .args(["-axww", "-o", "pid=,args="])
+                .stdin(std::process::Stdio::null())
+                .output()
+        })
+        .await;
         let why = match listed {
-            Ok(o) if o.status.success() => {
+            Ok(Ok(o)) if o.status.success() => {
                 match owner_in(&String::from_utf8_lossy(&o.stdout), native) {
                     None => return Ok(()),
                     Some(pid) => format!("process {pid} still has this session open"),
