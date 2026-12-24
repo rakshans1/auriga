@@ -102,6 +102,16 @@ struct Rt {
     declined: HashSet<ItemId>,
     /// Background tasks the current process reported.
     background: u32,
+    /// A continued session keeps its process while idle, as the CLI's own UI does: work the CLI
+    /// scheduled for later exists only in that process.
+    keep: bool,
+}
+
+impl Rt {
+    /// Stopping the process now loses nothing.
+    fn may_stop(&self) -> bool {
+        self.current.is_none() && self.pending.is_empty() && self.background == 0 && !self.keep
+    }
 }
 
 impl Sess {
@@ -1023,11 +1033,13 @@ impl Inner {
         live: &mut Option<Box<dyn Live>>,
         opened: crate::Opened,
     ) {
+        let keep = self.info(&sess.id).is_ok_and(|i| i.continued);
         let generation = {
             let mut rt = sess.rt();
             rt.generation += 1;
             rt.is_live = true;
             rt.background = 0;
+            rt.keep = keep;
             rt.last_activity = Some(Instant::now());
             rt.generation
         };
@@ -1052,11 +1064,7 @@ impl Inner {
             .filter_map(|s| {
                 let (is_live, at, idle) = {
                     let rt = s.rt();
-                    (
-                        rt.is_live,
-                        rt.last_activity,
-                        rt.current.is_none() && rt.pending.is_empty() && rt.background == 0,
-                    )
+                    (rt.is_live, rt.last_activity, rt.may_stop())
                 };
                 is_live.then_some((s, at, idle))
             })
@@ -1124,9 +1132,7 @@ impl Inner {
             let due = {
                 let rt = sess.rt();
                 rt.is_live
-                    && rt.current.is_none()
-                    && rt.pending.is_empty()
-                    && rt.background == 0
+                    && rt.may_stop()
                     && rt
                         .last_activity
                         .is_some_and(|t| t.elapsed() >= self.cfg.idle_timeout)

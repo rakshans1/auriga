@@ -99,6 +99,8 @@ cannot see one, and two writers damage the history.
   a continued one fails its turn and keeps the id.
 - One native id can be open in only one session (`invalid_state` otherwise).
 - Earlier history is not imported. The event log starts at the point of continuation.
+- Its process is never stopped for being idle or to make room, because work the CLI scheduled for later
+  lives only there. It starts again on the next turn after a daemon restart.
 - `session.close` gives the native session back. It refuses during a turn, with a pending request or
   with background work, and succeeds only when the process is gone. The auriga session then stays `ended`.
 
@@ -287,7 +289,7 @@ UI that was not attached while a request opened sees it on replay and in `sessio
 
 ## Lifecycle notes
 
-- **Idle stop.** A process idle for 5 min (`aurigad --idle-timeout`) is stopped (`session.notice
+- **Idle stop.** Except in a continued session, a process idle for 5 min (`aurigad --idle-timeout`) is stopped (`session.notice
   idle_stopped`, `live: false`); the next turn resumes it with `--resume <native_id>`.
 - **Background work.** A process that reports running background work is kept past the idle limit. When
   the work ends, the CLI may begin a turn by itself. It is recorded like any other turn, with an empty

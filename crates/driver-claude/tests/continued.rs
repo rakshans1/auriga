@@ -192,12 +192,10 @@ async fn background_work_keeps_the_process_and_its_own_turn_is_recorded() {
     assert!(matches!(&began.body, EventBody::TurnStarted { input } if input.text.is_empty()));
     let end = until(&mut rx, terminal).await;
     assert_eq!(end.turn, began.turn);
-    // Once nothing runs, idling stops it again.
-    until(
-        &mut rx,
-        |b| matches!(b, EventBody::SessionNotice { code, .. } if code == "idle_stopped"),
-    )
-    .await;
+    // Idling never stops a continued session: the CLI may have scheduled work for later.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let info = m.get_session(&s.id).unwrap().session;
+    assert!(info.live && info.background_tasks == 0);
     m.close_session(&s.id).await.unwrap();
 }
 
