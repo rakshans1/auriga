@@ -265,6 +265,10 @@ impl Driver for ClaudeDriver {
         Ok(probe_from_initialize(&resp, spec.account.id))
     }
 
+    fn continues_sessions(&self) -> bool {
+        true
+    }
+
     async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure> {
         let mut env = spec.env.clone();
         account_env(&spec.account, &mut env);
@@ -374,12 +378,12 @@ struct ClaudeLive {
 }
 
 impl ClaudeLive {
-    fn send_user(&mut self, input: &Input) -> Result<(), Failure> {
+    fn send_user(&mut self, input: &Input, steer: bool) -> Result<(), Failure> {
         let uuid = uuid::Uuid::new_v4().to_string();
         self.mapper
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .sent_user(uuid.clone());
+            .sent_user(uuid.clone(), steer);
         self.proc.send(&user_message(&input.text, &uuid))
     }
 }
@@ -387,11 +391,11 @@ impl ClaudeLive {
 #[async_trait]
 impl Live for ClaudeLive {
     async fn start(&mut self, input: &Input) -> Result<(), Failure> {
-        self.send_user(input)
+        self.send_user(input, false)
     }
 
     async fn steer(&mut self, input: &Input) -> Result<(), Failure> {
-        self.send_user(input)
+        self.send_user(input, true)
     }
 
     async fn interrupt(&mut self) -> Result<(), Failure> {
@@ -421,8 +425,13 @@ impl Live for ClaudeLive {
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), Failure> {
-        self.proc.shutdown().await;
-        Ok(())
+        if self.proc.shutdown().await {
+            return Ok(());
+        }
+        Err(Failure::new(
+            FailureClass::Crashed,
+            "claude did not exit after it was killed",
+        ))
     }
 }
 

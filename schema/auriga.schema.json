@@ -2320,6 +2320,10 @@
         "provider": {
           "$ref": "#/$defs/ProviderId"
         },
+        "resume": {
+          "description": "Continue this existing native session instead of starting one. The CLI is opened before\nthe call returns, so an id it cannot resume fails here. Whoever ran the session before\nmust have exited: auriga only knows its own processes.",
+          "type": "string"
+        },
         "source_policy": {
           "$ref": "#/$defs/CodexSourcePolicy"
         },
@@ -2466,6 +2470,16 @@
             }
           ],
           "description": "Runtime-only Auriga turn ID. Required by strict steering."
+        },
+        "background_tasks": {
+          "description": "Work the CLI keeps running between turns (background commands, subagents). The process\nis not stopped for being idle while this is above zero.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "continued": {
+          "description": "Continues a native session auriga did not create (`session.create {resume}`). Its\n`native_id` never changes: a resume that fails is an error, not a fresh session.",
+          "type": "boolean"
         },
         "created_at": {
           "description": "RFC 3339.",

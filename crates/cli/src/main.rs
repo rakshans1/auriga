@@ -306,6 +306,7 @@ async fn command(c: &mut Client, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 .call(
                     "session.create",
                     SessionCreateParams {
+                        resume: None,
                         source_policy: None,
                         strict_resume: false,
                         home: None,

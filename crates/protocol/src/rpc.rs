@@ -385,6 +385,12 @@ pub struct AccountsAddParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionCreateParams {
+    /// Continue this existing native session instead of starting one. The CLI is opened before
+    /// the call returns, so an id it cannot resume fails here. Whoever ran the session before
+    /// must have exited: auriga only knows its own processes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub resume: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "crate::CodexSourcePolicy")]
     pub source_policy: Option<crate::CodexSourcePolicy>,

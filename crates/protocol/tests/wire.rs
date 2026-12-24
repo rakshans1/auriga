@@ -110,6 +110,8 @@ fn policy_defaults() {
 #[test]
 fn flattened_fields_never_collide() {
     let info = SessionInfo {
+        continued: false,
+        background_tasks: 0,
         active_turn_id: None,
         history_commitment: None,
         source_policy: None,

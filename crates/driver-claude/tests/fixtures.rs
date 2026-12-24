@@ -378,3 +378,28 @@ fn cost_is_per_turn_although_claude_reports_it_cumulatively() {
         .collect();
     assert_eq!(costs, vec![0.001, 0.0002, 0.0, 0.0003]);
 }
+
+#[test]
+fn a_turn_claude_began_does_not_answer_a_waiting_message() {
+    let mut m = Mapper::new();
+    let init = json!({"type":"system","subtype":"init","session_id":"s","model":"m"});
+    let own = json!({"type":"result","subtype":"success","is_error":false,"terminal_reason":"completed",
+        "origin":{"kind":"task-notification"}});
+    let ended = |ev: &[DriverEvent]| {
+        ev.iter()
+            .any(|e| matches!(e, DriverEvent::TurnEnded { .. }))
+    };
+    let (ev, _) = m.on_message(&init);
+    assert!(ev.contains(&DriverEvent::TurnBegan));
+    m.sent_user("u1".into(), true);
+    assert!(!ended(&m.on_message(&own).0));
+    let (ev, _) = m.on_message(&init);
+    assert!(!ev.contains(&DriverEvent::TurnBegan));
+    let mut answer = own.clone();
+    answer["origin"] = json!({"kind":"human"});
+    answer["user_message_uuids"] = json!(["u1"]);
+    assert!(ended(&m.on_message(&answer).0));
+    // Alone, it is a turn of its own.
+    assert!(m.on_message(&init).0.contains(&DriverEvent::TurnBegan));
+    assert!(ended(&m.on_message(&own).0));
+}

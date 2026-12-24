@@ -243,17 +243,7 @@ impl Server {
             }
             "stop_all" => ok(m.stop_all().await),
             "daemon.status" => ok(DaemonStatus {
-                capabilities: if m.supports_strict_codex() {
-                    vec![
-                        "codex.strict_resume.v1".into(),
-                        "codex.import_barrier.v1".into(),
-                        "codex.history_commitment.v1".into(),
-                        "codex.verified_interrupt.v1".into(),
-                        "codex.read_only_adoption.v1".into(),
-                    ]
-                } else {
-                    vec![]
-                },
+                capabilities: m.capabilities(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 protocol: PROTOCOL_VERSION,
                 pid: std::process::id(),

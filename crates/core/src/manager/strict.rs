@@ -114,6 +114,7 @@ impl SessionManager {
             ));
         }
         let create = SessionCreateParams {
+            resume: None,
             source_policy: p.source_policy,
             provider: p.provider,
             account: Some(p.account),

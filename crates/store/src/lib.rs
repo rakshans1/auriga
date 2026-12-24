@@ -173,6 +173,7 @@ impl Store {
             ("expected_last_turn_id", "TEXT"),
             ("source_policy", "TEXT"),
             ("history_commitment", "TEXT"),
+            ("continued", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = ?1)",
@@ -247,8 +248,8 @@ impl Store {
         });
         self.conn.execute(
             "INSERT INTO sessions (id, provider, account, native_id, cwd, model, effort, policy, labels, state, limited, title, created_at, updated_at, env,
-             strict_resume, home, path, expected_turn_count, expected_last_turn_id, source_policy, history_commitment)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+             strict_resume, home, path, expected_turn_count, expected_last_turn_id, source_policy, history_commitment, continued)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
             params![
                 s.id.as_str(),
                 s.provider.as_str(),
@@ -274,6 +275,7 @@ impl Store {
                 s.expected_last_turn_id,
                 source_policy,
                 s.history_commitment.as_ref().map(serde_json::to_string).transpose()?,
+                s.continued,
             ],
         )?;
         Ok(())
@@ -360,6 +362,20 @@ impl Store {
             params![id.as_str(), native_id, model],
         )?;
         Ok(())
+    }
+
+    /// The open session bound to a native id, if any.
+    pub fn open_native(&self, provider: &ProviderId, native_id: &str) -> Result<Option<SessionId>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM sessions WHERE provider = ?1 AND native_id = ?2 COLLATE NOCASE
+                 AND state <> 'ended' LIMIT 1",
+                params![provider.as_str(), native_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .map(SessionId))
     }
 
     pub fn clear_native(&self, id: &SessionId) -> Result<()> {
@@ -784,7 +800,7 @@ const SESSION_SELECT: &str = "SELECT s.id, s.provider, s.account, s.native_id, s
     (SELECT COUNT(*) FROM turns t WHERE t.session_id = s.id),
     (SELECT COUNT(*) FROM requests r WHERE r.session_id = s.id AND r.state = 'pending'),
     (SELECT COALESCE(MAX(cursor), 0) FROM events e WHERE e.session_id = s.id),
-    s.env, s.strict_resume, s.home, s.path, s.expected_turn_count, s.expected_last_turn_id, s.source_policy, s.history_commitment
+    s.env, s.strict_resume, s.home, s.path, s.expected_turn_count, s.expected_last_turn_id, s.source_policy, s.history_commitment, s.continued
     FROM sessions s";
 
 fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInfo>> {
@@ -800,6 +816,8 @@ fn session_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<SessionInf
             account: AccountId(r.get(2)?),
             native_id: r.get(3)?,
             strict_resume: r.get(18)?,
+            continued: r.get(25)?,
+            background_tasks: 0,
             home: r.get(19)?,
             path: r.get(20)?,
             expected_turn_count: r.get(21)?,
@@ -892,6 +910,8 @@ mod tests {
 
     fn session(id: &str) -> SessionInfo {
         SessionInfo {
+            continued: false,
+            background_tasks: 0,
             id: id.into(),
             provider: "claude".into(),
             account: "default".into(),

@@ -87,6 +87,10 @@ pub enum DriverEvent {
     RequestCancelled {
         key: String,
     },
+    /// The CLI began a turn nobody sent, for example because a background task finished.
+    TurnBegan,
+    /// How many background tasks the CLI is running now.
+    BackgroundTasks(u32),
     /// The running turn ended.
     TurnEnded {
         status: TurnStatus,
@@ -118,6 +122,11 @@ pub trait Driver: Send + Sync {
     /// Start or resume a session. A resume the provider cannot honour fails with
     /// [`FailureClass::ResumeLost`]; the manager then opens a fresh one with a summary.
     async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure>;
+
+    /// Whether `open` can continue a native session that something else created.
+    fn continues_sessions(&self) -> bool {
+        false
+    }
 
     fn supports_strict_resume(&self) -> bool {
         false

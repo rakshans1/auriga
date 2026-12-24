@@ -30,11 +30,11 @@ the Rust types disagree, the types win and this page is a bug.
 | `providers.probe` | `{provider, account?}` | `Probe` | Signed in? `plan`, `email`, `organization`, `api_key_source` (`none` = subscription), `models`, last-known `limits`. **Spends no model tokens** (Claude: the `initialize` handshake only). |
 | `accounts.list` | `{provider?}` | `{accounts: Account[]}` | `default` per provider plus added config dirs. |
 | `accounts.add` | `{provider, id, dir}` | `Account` | Another sign-in via `CLAUDE_CONFIG_DIR` (Codex: `CODEX_HOME`). |
-| `session.create` | `{provider, cwd, account?, model?, effort?, policy?, labels?, env?, input?}` | `{session: SessionInfo, turn?}` | Creates a session (state `idle`). With `input`, starts the first turn. `cwd` must be an existing absolute directory. |
-| `session.resume` | `{session}` | `SessionInfo` | Reopens an `ended` session (to `idle`). The CLI process starts lazily on the next turn. |
+| `session.create` | `{provider, cwd, account?, model?, effort?, policy?, labels?, env?, input?, resume?}` | `{session: SessionInfo, turn?}` | Creates a session (state `idle`). With `input`, starts the first turn. `cwd` must be an existing absolute directory. `resume` continues an existing native session, see [Continued sessions](#continued-sessions). |
+| `session.resume` | `{session}` | `SessionInfo` | Reopens an `ended` session (to `idle`). The CLI process starts lazily on the next turn. Refused for a continued session: continue it again instead. |
 | `session.list` | `{provider?, states?, labels?, limit?}` | `{sessions: SessionInfo[]}` | Newest first. Every given label must match. |
 | `session.get` | `{session}` | `{session: SessionInfo, pending: Request[]}` | One session and its pending requests. |
-| `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. |
+| `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. A continued session refuses while anything runs, and answers only once the process is gone. |
 | `session.fork` | `{session}` | – | Not implemented yet (`not_implemented`). |
 | `turn.start` | `{session, input: {text}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
 | `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in; Codex: `turn/steer`). Starts a turn when idle. |
@@ -80,9 +80,27 @@ Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to
   `policy.allow_api_keys`. A consumer uses it to tell the agent which of its runs it is in.
 - `live` says whether a CLI process runs right now. Processes stop after 5 min idle and the next turn
   resumes them transparently (`--resume <native_id>`).
+- `continued` is true for a session made with `resume`. `background_tasks` counts the background work the
+  CLI reports as running; a process with background work is not stopped for being idle. Both are left
+  out when false or zero.
 - Ids: `ses_`, `turn_`, `req_` + 26 lowercase base32 chars, time-ordered. Item ids come from the
   provider (`toolu_…`, `<message id>:<block>`) and are unique within a session; request items use the
   request id.
+
+### Continued sessions
+
+`session.create {resume: "<native id>"}` continues a session that auriga did not create, such as a chat
+from the provider's own terminal UI. `daemon.status.capabilities` lists `claude.continue.v1` when the
+daemon supports it. **The caller must first stop every other process that has the session open.** Auriga
+cannot see one, and two writers damage the history.
+
+- The CLI is opened first. If the resume fails, the call fails and no session is recorded.
+- The native id never changes. Where another session would start fresh with a summary (`resume_lost`),
+  a continued one fails its turn and keeps the id.
+- One native id can be open in only one session (`invalid_state` otherwise).
+- Earlier history is not imported. The event log starts at the point of continuation.
+- `session.close` gives the native session back. It refuses during a turn, with a pending request or
+  with background work, and succeeds only when the process is gone. The auriga session then stays `ended`.
 
 ### States
 
@@ -271,7 +289,10 @@ UI that was not attached while a request opened sees it on replay and in `sessio
 
 - **Idle stop.** A process idle for 5 min (`aurigad --idle-timeout`) is stopped (`session.notice
   idle_stopped`, `live: false`); the next turn resumes it with `--resume <native_id>`.
-- **Lost resume.** If the CLI says "No conversation found", auriga starts a fresh native session,
+- **Background work.** A process that reports running background work is kept past the idle limit. When
+  the work ends, the CLI may begin a turn by itself. It is recorded like any other turn, with an empty
+  `input` in `turn.started`.
+- **Lost resume.** Except in a continued session: if the CLI says "No conversation found", auriga starts a fresh native session,
   prepends a summary of the recorded turns to the next input, and emits `session.notice resume_lost`
   (`warning`) plus `session.native` with the new id. Never silent.
 - **Daemon restart.** Children die with the daemon. On start, sessions that were `working` or

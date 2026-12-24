@@ -5,21 +5,26 @@
 //! - `approve`: asks permission for a Write; on allow writes `hello.txt` in cwd.
 //! - `slow`: streams text slowly until interrupted.
 //! - `ask`: asks an AskUserQuestion question and echoes the answer.
+//! - `background`: starts a background task, ends the turn, and begins a turn by itself when the
+//!   task finishes 400 ms later.
 //! - anything else: replies `echo: <text>`.
 //!
 //! `--resume <id>` with `FAKE_CLAUDE_LOSE_RESUME=1` fails like a missing conversation.
+//! `FAKE_CLAUDE_OTHER_ID=1` answers with another session id than the resumed one.
 //! `FAKE_CLAUDE_LOG=<file>` appends every stdin line.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct Fake {
     session: String,
     rx: Receiver<Value>,
     n: u64,
     log: Option<std::fs::File>,
+    /// When the background task finishes.
+    due: Option<Instant>,
 }
 
 fn out(v: Value) {
@@ -138,6 +143,26 @@ impl Fake {
         }
     }
 
+    fn tasks(&mut self, n: usize) {
+        let tasks: Vec<Value> = (0..n).map(|i| json!({"task_id":format!("b{i}")})).collect();
+        out(
+            json!({"type":"system","subtype":"background_tasks_changed","tasks":tasks,"session_id":self.session}),
+        );
+    }
+
+    /// The background task finished: claude begins a turn nobody sent.
+    fn own_turn(&mut self) {
+        self.due = None;
+        self.tasks(0);
+        self.init();
+        self.text("msg_own", "saw it");
+        let u = self.uuid();
+        out(
+            json!({"type":"result","subtype":"success","is_error":false,"session_id":self.session,"total_cost_usd":0.001,"usage":{},
+            "terminal_reason":"completed","uuid":u,"result":"saw it","origin":{"kind":"task-notification"}}),
+        );
+    }
+
     fn turn(&mut self, text: &str, uuid: &str) {
         self.init();
         let s = self.session.clone();
@@ -222,6 +247,11 @@ impl Fake {
                 }
             }
             self.result(uuid, true, "completed", "done counting");
+        } else if text.contains("background") {
+            self.tasks(1);
+            self.text("msg_bg", "started");
+            self.result(uuid, true, "completed", "started");
+            self.due = Some(Instant::now() + Duration::from_millis(400));
         } else {
             self.text(&format!("msg_{}", self.n), &format!("echo: {text}"));
             self.result(uuid, true, "completed", "echo");
@@ -268,12 +298,17 @@ fn main() {
             .open(p)
             .ok()
     });
+    let resume = resume.map(|r| match std::env::var_os("FAKE_CLAUDE_OTHER_ID") {
+        Some(_) => format!("other-{r}"),
+        None => r,
+    });
     let session = resume.unwrap_or_else(|| format!("fake-{}", std::process::id()));
     let mut f = Fake {
         session,
         rx,
         n: 0,
         log,
+        due: None,
     };
     if let Ok(argv) = std::env::var("FAKE_CLAUDE_ARGV_LOG") {
         let _ = std::fs::write(argv, args.join("\n"));
@@ -283,7 +318,13 @@ fn main() {
         vars.sort();
         let _ = std::fs::write(path, vars.join("\n"));
     }
-    while let Some(m) = f.next(None) {
+    loop {
+        let wait = f.due.map(|d| d.saturating_duration_since(Instant::now()));
+        let Some(m) = f.next(wait) else { break };
+        if m.is_null() {
+            f.own_turn();
+            continue;
+        }
         match m["type"].as_str() {
             Some("control_request") => {
                 f.control(&m);

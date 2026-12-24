@@ -236,19 +236,22 @@ impl Proc {
         }
     }
 
-    /// Close stdin, give claude a moment to exit, then kill it.
-    pub(crate) async fn shutdown(&mut self) {
+    /// Close stdin, give claude a moment to exit, then kill it. Returns whether it is gone.
+    pub(crate) async fn shutdown(&mut self) -> bool {
         self.stdin = None;
         let mut exited = self.exited.clone();
         let graceful =
             tokio::time::timeout(Duration::from_secs(3), exited.wait_for(|e| e.is_some()))
                 .await
                 .is_ok();
-        if !graceful {
-            self.kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), exited.wait_for(|e| e.is_some()))
-                .await;
+        if graceful {
+            return true;
         }
+        self.kill();
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), exited.wait_for(|e| e.is_some())).await,
+            Ok(Ok(_))
+        )
     }
 }
 

@@ -102,6 +102,10 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// Per-session approval policy.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Policy {
@@ -194,6 +198,14 @@ pub struct SessionInfo {
     /// Require verified Codex identity and never fall back to a fresh thread.
     #[serde(default, skip_serializing_if = "is_false")]
     pub strict_resume: bool,
+    /// Continues a native session auriga did not create (`session.create {resume}`). Its
+    /// `native_id` never changes: a resume that fails is an error, not a fresh session.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub continued: bool,
+    /// Work the CLI keeps running between turns (background commands, subagents). The process
+    /// is not stopped for being idle while this is above zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub background_tasks: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

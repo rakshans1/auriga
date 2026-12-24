@@ -40,6 +40,8 @@ pub struct Mapper {
     tools: HashMap<String, OpenTool>,
     /// User message uuids sent and not yet answered by a `result`.
     awaiting: Vec<String>,
+    /// A turn is open: auriga started one, or claude began one by itself.
+    turn_open: bool,
     last_rejection: Option<RateLimit>,
     session_id: Option<String>,
     /// claude's `total_cost_usd` is cumulative per process; turns report the difference.
@@ -57,8 +59,11 @@ impl Mapper {
     }
 
     /// A user message with this uuid was written to the CLI.
-    pub fn sent_user(&mut self, uuid: String) {
+    pub fn sent_user(&mut self, uuid: String, steer: bool) {
         self.awaiting.push(uuid);
+        // A steer can reach claude just after its turn ended. Claude then runs it as a turn
+        // of its own, which `init` announces.
+        self.turn_open |= !steer;
     }
 
     /// Map one stdout message (not a control_response). Returns the events and, for a
@@ -96,6 +101,17 @@ impl Mapper {
                         native_id: sid.to_owned(),
                         model: str_at(m, "model").map(str::to_owned),
                     });
+                }
+                // `init` opens every turn, including the ones claude begins by itself when a
+                // background task finishes.
+                if !self.turn_open {
+                    self.turn_open = true;
+                    out.push(DriverEvent::TurnBegan);
+                }
+            }
+            Some("background_tasks_changed") => {
+                if let Some(tasks) = m.get("tasks").and_then(Value::as_array) {
+                    out.push(DriverEvent::BackgroundTasks(tasks.len() as u32));
                 }
             }
             Some("api_retry") => out.push(DriverEvent::Notice {
@@ -315,13 +331,18 @@ impl Mapper {
         // A steered message the CLI runs as its own pass yields an extra result; the turn ends
         // when every message sent into it has been answered.
         // Unknown uuids (or none) answer everything, so a turn can never hang on bookkeeping.
+        // Except a turn claude began by itself: it names its origin and answers no message, so
+        // what was sent meanwhile is still to come.
+        let own_turn = answered.is_empty()
+            && m.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification");
         if self.awaiting.iter().any(|u| answered.contains(u)) {
             self.awaiting.retain(|u| !answered.contains(u));
-        } else {
+        } else if !own_turn {
             self.awaiting.clear();
         }
         if self.awaiting.is_empty() || status != TurnStatus::Completed {
             self.awaiting.clear();
+            self.turn_open = false;
             self.last_rejection = None;
             // Text cut off by an interrupt never gets its block stop.
             let open_status = if status == TurnStatus::Completed {

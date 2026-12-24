@@ -5,6 +5,7 @@
 //! `Sess.live` is an async mutex around the running [`Live`]. Lock order when both are
 //! needed: take what you need from `rt`, drop it, then lock `live`.
 
+mod continued;
 mod imports;
 mod strict;
 use crate::clock;
@@ -68,6 +69,8 @@ struct Inner {
     tx: broadcast::Sender<Event>,
     drivers: BTreeMap<ProviderId, Arc<dyn Driver>>,
     sessions: Mutex<HashMap<SessionId, Arc<Sess>>>,
+    /// Serializes `session.create {resume}`, so one native session gets one binding.
+    continuing: AsyncMutex<()>,
     path: String,
 }
 
@@ -97,6 +100,8 @@ struct Rt {
     pending: HashMap<String, RequestId>,
     /// Tool items whose approval was refused.
     declined: HashSet<ItemId>,
+    /// Background tasks the current process reported.
+    background: u32,
 }
 
 impl Sess {
@@ -138,6 +143,7 @@ impl SessionManager {
             tx,
             drivers: drivers.into_iter().map(|d| (d.provider(), d)).collect(),
             sessions: Mutex::new(HashMap::new()),
+            continuing: AsyncMutex::new(()),
             path,
         });
         inner.recover()?;
@@ -266,6 +272,8 @@ impl SessionManager {
             history_commitment: None,
             source_policy: p.source_policy,
             strict_resume: p.strict_resume,
+            continued: false,
+            background_tasks: 0,
             home: p.home,
             path: None,
             expected_turn_count: None,
@@ -303,6 +311,9 @@ impl SessionManager {
             return Err(CoreError::InvalidParams(
                 "home requires strict_resume".into(),
             ));
+        }
+        if p.resume.is_some() {
+            return self.continue_session(p).await;
         }
         let input = p.input.take();
         let info = self.new_session(p)?;
@@ -360,6 +371,12 @@ impl SessionManager {
                     "released strict sessions must be imported again".into(),
                 ));
             }
+            if info.continued {
+                return Err(CoreError::InvalidState(
+                    "a closed continued session may have another owner; create it again with `resume`"
+                        .into(),
+                ));
+            }
             self.inner.transition(id, SessionState::Idle, None)?;
         }
         self.inner.info(id)
@@ -370,6 +387,9 @@ impl SessionManager {
         let sess = self.inner.sess(id)?;
         if info.strict_resume {
             return self.inner.close_strict(&sess).await;
+        }
+        if info.continued {
+            return self.inner.close_continued(&sess).await;
         }
         self.inner.interrupt(&sess).await?;
         self.inner.stop_process(&sess, None).await;
@@ -530,11 +550,26 @@ impl SessionManager {
         }
     }
 
-    pub fn supports_strict_codex(&self) -> bool {
-        self.inner
-            .drivers
-            .get(&ProviderId::from("codex"))
-            .is_some_and(|d| d.supports_strict_resume())
+    /// Optional features a client may rely on, from the drivers of this runtime.
+    pub fn capabilities(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (provider, driver) in &self.inner.drivers {
+            if driver.continues_sessions() {
+                out.push(format!("{provider}.continue.v1"));
+            }
+            if driver.supports_strict_resume() {
+                for feature in [
+                    "strict_resume",
+                    "import_barrier",
+                    "history_commitment",
+                    "verified_interrupt",
+                    "read_only_adoption",
+                ] {
+                    out.push(format!("{provider}.{feature}.v1"));
+                }
+            }
+        }
+        out
     }
 
     pub fn live_count(&self) -> usize {
@@ -595,6 +630,7 @@ impl Inner {
             let rt = sess.rt();
             info.live = rt.is_live;
             info.active_turn_id = rt.current.clone();
+            info.background_tasks = if rt.is_live { rt.background } else { 0 };
         }
     }
 
@@ -725,8 +761,9 @@ impl Inner {
             }
             strict::clean(&info)?;
         }
-        // Only strict close serializes with turn admission.
-        if !info.strict_resume {
+        // Only a strict or continued close serializes with turn admission. A steer into a
+        // running turn does not start one.
+        if !info.strict_resume && !info.continued {
             drop(gate);
         }
         if steer {
@@ -922,6 +959,12 @@ impl Inner {
             }
             return Ok(());
         }
+        if sess.rt().detach_failed {
+            return Err(Failure::new(
+                FailureClass::Crashed,
+                "a previous CLI process could not be confirmed stopped",
+            ));
+        }
         self.make_room(&sess.id).await;
         let internal = |e: CoreError| Failure::new(FailureClass::ProviderError, e.to_string());
         let info = self.info(&sess.id).map_err(internal)?;
@@ -937,7 +980,7 @@ impl Inner {
         let mut spec = self.spec(&info).map_err(internal)?;
         let opened = match driver.open(spec.clone()).await {
             Ok(o) => o,
-            Err(f) if f.class == FailureClass::ResumeLost => {
+            Err(f) if f.class == FailureClass::ResumeLost && !info.continued => {
                 let events = self
                     .store()
                     .session_events(&info.id, 0, u32::MAX)
@@ -984,6 +1027,7 @@ impl Inner {
             let mut rt = sess.rt();
             rt.generation += 1;
             rt.is_live = true;
+            rt.background = 0;
             rt.last_activity = Some(Instant::now());
             rt.generation
         };
@@ -1011,7 +1055,7 @@ impl Inner {
                     (
                         rt.is_live,
                         rt.last_activity,
-                        rt.current.is_none() && rt.pending.is_empty(),
+                        rt.current.is_none() && rt.pending.is_empty() && rt.background == 0,
                     )
                 };
                 is_live.then_some((s, at, idle))
@@ -1082,6 +1126,7 @@ impl Inner {
                 rt.is_live
                     && rt.current.is_none()
                     && rt.pending.is_empty()
+                    && rt.background == 0
                     && rt
                         .last_activity
                         .is_some_and(|t| t.elapsed() >= self.cfg.idle_timeout)
@@ -1150,12 +1195,13 @@ impl Inner {
         let t = turn.as_ref();
         match ev {
             DriverEvent::Native { native_id, model } => {
-                let known = self
-                    .store()
-                    .get_session(id)
-                    .ok()
-                    .flatten()
-                    .and_then(|s| s.native_id);
+                let stored = self.store().get_session(id).ok().flatten();
+                let continued = stored.as_ref().is_some_and(|s| s.continued);
+                let known = stored.and_then(|s| s.native_id);
+                if continued && known.as_deref() != Some(native_id.as_str()) {
+                    self.lose_continued(sess, &native_id).await;
+                    return;
+                }
                 if known.as_deref() != Some(native_id.as_str())
                     && self
                         .store()
@@ -1165,6 +1211,8 @@ impl Inner {
                     self.emit(id, t, EventBody::SessionNative { native_id, model });
                 }
             }
+            DriverEvent::TurnBegan => self.adopt_turn(sess),
+            DriverEvent::BackgroundTasks(n) => sess.rt().background = n,
             DriverEvent::ItemStarted(item) => {
                 self.emit(id, t, EventBody::ItemStarted { item });
             }
