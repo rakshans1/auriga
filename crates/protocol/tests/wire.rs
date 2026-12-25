@@ -15,7 +15,7 @@ fn approval_request_item_is_flat() {
     let item = Item::new(
         "req_1",
         ItemStatus::InProgress,
-        ItemBody::Request(Request {
+        ItemBody::Request(Box::new(Request {
             request_id: "req_1".into(),
             state: RequestState::Pending,
             options: DecisionKind::APPROVAL.to_vec(),
@@ -32,7 +32,7 @@ fn approval_request_item_is_flat() {
             }),
             decision: None,
             answered_by: None,
-        }),
+        })),
     );
     let j = roundtrip(&item);
     assert_eq!(j["kind"], "request");

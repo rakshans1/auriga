@@ -749,7 +749,7 @@ async fn follow(
                     EventBody::ItemStarted { item: Item { body: ItemBody::Request(req), .. } }
                         if req.state == RequestState::Pending =>
                     {
-                        queue.push_back(req.clone());
+                        queue.push_back((**req).clone());
                         last_rendered = Some(req.request_id.clone());
                     }
                     EventBody::ItemCompleted { item: Item { body: ItemBody::Request(req), .. } } => {

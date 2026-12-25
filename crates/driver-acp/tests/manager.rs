@@ -141,7 +141,7 @@ fn terminal(e: &Event) -> (TurnStatus, Option<FailureClass>) {
 fn pending_request(e: &Event) -> Option<Request> {
     match &e.body {
         EventBody::ItemStarted { item } => match &item.body {
-            ItemBody::Request(r) if r.state == RequestState::Pending => Some(r.clone()),
+            ItemBody::Request(r) if r.state == RequestState::Pending => Some((**r).clone()),
             _ => None,
         },
         _ => None,

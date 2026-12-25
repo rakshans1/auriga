@@ -1669,7 +1669,7 @@ impl Inner {
                 &sess.id,
                 turn.as_ref(),
                 EventBody::ItemCompleted {
-                    item: Item::new(rid.as_str(), status, ItemBody::Request(request)),
+                    item: Item::new(rid.as_str(), status, ItemBody::Request(Box::new(request))),
                 },
             );
             return;
@@ -1682,7 +1682,7 @@ impl Inner {
                 item: Item::new(
                     rid.as_str(),
                     ItemStatus::InProgress,
-                    ItemBody::Request(request),
+                    ItemBody::Request(Box::new(request)),
                 ),
             },
         );
@@ -1832,7 +1832,7 @@ impl Inner {
                 item: Item::new(
                     request.request_id.as_str(),
                     status,
-                    ItemBody::Request(request.clone()),
+                    ItemBody::Request(Box::new(request.clone())),
                 ),
             },
         );

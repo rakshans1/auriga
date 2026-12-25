@@ -99,7 +99,7 @@ pub enum ItemBody {
         output: Option<String>,
     },
     /// An approval or a question waiting for `request.respond`.
-    Request(Request),
+    Request(Box<Request>),
     /// Token and cost accounting for the turn, as the CLI reports it.
     Usage(Usage),
     /// The plan's usage windows, as the CLI reports them.
