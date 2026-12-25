@@ -97,11 +97,26 @@ pub enum DriverEvent {
     },
     /// The CLI began a turn nobody sent, for example because a background task finished.
     TurnBegan,
+    /// The CLI left its conversation for a new, empty one, as [`Live::clear`] asked. Every event
+    /// after this one belongs to the new conversation.
+    Cleared {
+        native_id: String,
+    },
+    /// The CLI answered [`Live::clear`] and is still in the same conversation.
+    NotCleared {
+        message: String,
+    },
     /// How many background tasks the CLI is running now.
     BackgroundTasks(u32),
     /// The permission mode Claude is in now: it reports one with every turn and every change, also
     /// one that followed from an answer (an approved plan, a rule for the session).
     PermissionMode(ClaudePermissionMode),
+    /// The CLI's answer to [`Live::configure`], in order with everything else it reports: what is in
+    /// effect now, which can differ from what was asked, or why nothing changed.
+    Configured {
+        key: String,
+        result: Result<Setting, Failure>,
+    },
     /// The running turn ended.
     TurnEnded {
         status: TurnStatus,
@@ -150,6 +165,11 @@ pub trait Driver: Send + Sync {
             "{} sessions keep the settings they were created with",
             self.provider()
         ))
+    }
+
+    /// Whether its sessions implement [`Live::clear`].
+    fn clears_sessions(&self) -> bool {
+        false
     }
 
     fn supports_strict_resume(&self) -> bool {
@@ -204,11 +224,21 @@ pub trait Live: Send {
     /// Answer the request the driver raised as `key`.
     async fn respond(&mut self, key: &str, decision: &Decision) -> Result<(), Failure>;
 
-    /// Change a setting of the running process, also during a turn. Returns once the CLI confirmed it.
-    async fn configure(&mut self, _setting: &Setting) -> Result<(), Failure> {
+    /// Ask the running process to change a setting, also during a turn. Returns once the CLI was
+    /// asked; [`DriverEvent::Configured`] with this `key` tells the outcome.
+    async fn configure(&mut self, _key: &str, _setting: &Setting) -> Result<(), Failure> {
         Err(Failure::new(
             FailureClass::ProviderError,
             "settings cannot change while the session runs",
+        ))
+    }
+
+    /// Ask the CLI to go on with a new, empty conversation in the same process. Returns once the
+    /// CLI was asked; [`DriverEvent::Cleared`] or [`DriverEvent::NotCleared`] tells the outcome.
+    async fn clear(&mut self) -> Result<(), Failure> {
+        Err(Failure::new(
+            FailureClass::ProviderError,
+            "this CLI cannot clear a conversation",
         ))
     }
 

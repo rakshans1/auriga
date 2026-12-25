@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 
 fn validate_strict_input(input: &Input) -> Result<()> {
     if input.images.is_empty() {
@@ -44,6 +44,11 @@ pub struct ManagerConfig {
     pub idle_timeout: Duration,
     /// How long an interrupt may take before the process is killed.
     pub interrupt_timeout: Duration,
+    /// How long the CLI may take to open a new conversation before it is stopped. Its own hooks
+    /// run in this time.
+    pub clear_timeout: Duration,
+    /// How long a caller waits until the CLI confirms a changed setting.
+    pub configure_timeout: Duration,
     /// Soft cap on live processes: when reached, the least recently active idle process is
     /// stopped before a new one starts.
     pub max_live: usize,
@@ -60,6 +65,8 @@ impl ManagerConfig {
             consumer: "auriga".into(),
             idle_timeout: Duration::from_secs(300),
             interrupt_timeout: Duration::from_secs(10),
+            clear_timeout: Duration::from_secs(30),
+            configure_timeout: Duration::from_secs(10),
             max_live: 16,
             path: None,
             base_env: None,
@@ -115,12 +122,24 @@ struct Rt {
     /// A continued session keeps its process while idle, as the CLI's own UI does: work the CLI
     /// scheduled for later exists only in that process.
     keep: bool,
+    /// The CLI was asked for a new conversation and has not answered yet.
+    clearing: Option<continued::Clearing>,
+    /// Callers that wait for the CLI to confirm a setting, by request key.
+    configuring: HashMap<String, oneshot::Sender<std::result::Result<(), Failure>>>,
 }
 
 impl Rt {
     /// Stopping the process now loses nothing.
     fn may_stop(&self) -> bool {
         self.current.is_none() && self.pending.is_empty() && self.background == 0 && !self.keep
+    }
+
+    /// Requests that no turn's end will settle: background work asked them, and its process ends.
+    fn take_requests_without_turn(&mut self) -> Vec<RequestId> {
+        if self.current.is_some() {
+            return Vec::new();
+        }
+        self.pending.drain().map(|(_, r)| r).collect()
     }
 }
 
@@ -139,7 +158,6 @@ impl Sess {
 }
 
 const MAX_EVENTS_READ: u32 = 5000;
-const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl SessionManager {
     /// Open the store, recover sessions orphaned by a previous daemon, start the idle reaper.
@@ -467,7 +485,7 @@ impl SessionManager {
             .check_setting(&setting)
             .map_err(CoreError::InvalidParams)?;
         let sess = inner.sess(&p.session)?;
-        let _gate = sess.lifecycle.lock().await;
+        let gate = sess.lifecycle.lock().await;
         let mut live = sess.live.lock().await;
         let info = inner.info(&p.session)?;
         if info.state == SessionState::Ended {
@@ -486,19 +504,57 @@ impl SessionManager {
                 ));
             }
         }
-        if let Some(l) = live.as_mut() {
-            tokio::time::timeout(CONFIGURE_TIMEOUT, l.configure(&setting))
-                .await
-                .map_err(|_| {
-                    Failure::new(
-                        FailureClass::Timeout,
-                        "the CLI did not confirm the change in time",
-                    )
-                })??;
+        let Some(l) = live.as_mut() else {
+            // Stored before anybody can start a process with the old value.
+            inner.record_setting(&p.session, setting)?;
+            return inner.info(&p.session);
+        };
+        let key = clock::new_id("set");
+        let (done, answer) = oneshot::channel();
+        sess.rt().configuring.insert(key.clone(), done);
+        if let Err(f) = l.configure(&key, &setting).await {
+            sess.rt().configuring.remove(&key);
+            return Err(f.into());
         }
+        // Nothing waits behind this: an interrupt or an answer still reaches the CLI. Its
+        // confirmation is stored when it comes, also after this call gave up.
         drop(live);
-        inner.record_setting(&p.session, setting)?;
+        drop(gate);
+        match tokio::time::timeout(inner.cfg.configure_timeout, answer).await {
+            Ok(Ok(result)) => result?,
+            Ok(Err(_)) => {
+                return Err(Failure::new(
+                    FailureClass::Crashed,
+                    "the CLI process ended before it confirmed the change",
+                )
+                .into());
+            }
+            Err(_) => {
+                return Err(Failure::new(
+                    FailureClass::Timeout,
+                    "the CLI has not confirmed the change yet; session.settings tells if it does",
+                )
+                .into());
+            }
+        }
         inner.info(&p.session)
+    }
+
+    /// Open a new conversation in the CLI process of a continued session. The process goes to a
+    /// new session, which is returned, and this one ends with its conversation intact.
+    pub async fn clear_session(
+        &self,
+        id: &SessionId,
+        labels: BTreeMap<String, String>,
+    ) -> Result<SessionInfo> {
+        let info = self.inner.info(id)?;
+        if !info.continued || !self.inner.driver(&info.provider)?.clears_sessions() {
+            return Err(CoreError::InvalidState(
+                "only a continued Claude session can be cleared; create a new one instead".into(),
+            ));
+        }
+        let sess = self.inner.sess(id)?;
+        self.inner.clear_continued(&sess, labels).await
     }
 
     pub async fn start_turn(&self, id: &SessionId, input: Input) -> Result<TurnStartResult> {
@@ -641,9 +697,9 @@ impl SessionManager {
 
     /// Interrupt every running turn and stop every process. Sessions stay resumable.
     pub async fn stop_all(&self) -> StopAllResult {
-        let all: Vec<Arc<Sess>> = self.inner.sessions_map().values().cloned().collect();
+        let mut seen = HashSet::new();
         let mut stopped = Vec::new();
-        for sess in all {
+        while let Some(sess) = self.inner.unseen(&mut seen) {
             let (live, working) = {
                 let rt = sess.rt();
                 (rt.is_live, rt.current.is_some())
@@ -660,8 +716,8 @@ impl SessionManager {
 
     /// Stop every process (daemon shutdown).
     pub async fn shutdown(&self) {
-        let all: Vec<Arc<Sess>> = self.inner.sessions_map().values().cloned().collect();
-        for sess in all {
+        let mut seen = HashSet::new();
+        while let Some(sess) = self.inner.unseen(&mut seen) {
             let _ = self.inner.interrupt(&sess).await;
             self.inner.stop_process(&sess, None).await;
         }
@@ -677,6 +733,9 @@ impl SessionManager {
             if provider.as_str() == "claude" {
                 out.push("claude.permission_mode.v1".into());
                 out.push("claude.live_settings.v1".into());
+            }
+            if driver.clears_sessions() {
+                out.push(format!("{provider}.clear.v1"));
             }
             if driver.supports_strict_resume() {
                 for feature in [
@@ -1208,14 +1267,34 @@ impl Inner {
         };
         *live = Some(opened.live);
         let inner = self.clone();
-        let sess2 = sess.clone();
+        let mut sess = sess.clone();
+        let mut generation = generation;
         let mut events = opened.events;
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                inner.on_driver_event(&sess2, generation, ev).await;
+                if let DriverEvent::Cleared { native_id } = ev {
+                    // The process and everything it says from here on belong to another session.
+                    if let Some(next) = inner.hand_over(&sess, generation, &native_id).await {
+                        (sess, generation) = next;
+                    }
+                    continue;
+                }
+                inner.on_driver_event(&sess, generation, ev).await;
             }
-            inner.on_exit(&sess2, generation, None).await;
+            inner.on_exit(&sess, generation, None).await;
         });
+    }
+
+    /// A session not in `seen` yet, which it joins. Asked again after each one, because a clear
+    /// can move a process to a new session meanwhile.
+    fn unseen(&self, seen: &mut HashSet<SessionId>) -> Option<Arc<Sess>> {
+        let next = self
+            .sessions_map()
+            .values()
+            .find(|s| !seen.contains(&s.id))
+            .cloned()?;
+        seen.insert(next.id.clone());
+        Some(next)
     }
 
     /// Stop the least recently active idle process when the live cap is reached.
@@ -1251,7 +1330,7 @@ impl Inner {
 
     async fn detach(&self, sess: &Arc<Sess>, notice: Option<&str>) -> Result<()> {
         let mut live = sess.live.lock().await;
-        let l = {
+        let (l, asked) = {
             let mut rt = sess.rt();
             if notice.is_some_and(|n| matches!(n, "evicted" | "idle_stopped"))
                 && rt.current.is_some()
@@ -1267,8 +1346,11 @@ impl Inner {
                 rt.closing_gen = Some(rt.generation);
             }
             rt.is_live = false;
-            l
+            rt.clearing = None;
+            rt.configuring.clear();
+            (l, rt.take_requests_without_turn())
         };
+        self.withdraw(sess, asked);
         if let Err(f) = l.close().await {
             sess.rt().detach_failed = true;
             return Err(f.into());
@@ -1312,20 +1394,32 @@ impl Inner {
         generation: u64,
         exit: Option<(Option<i32>, String)>,
     ) {
-        let (turn, expected) = {
+        let (turn, expected, asked) = {
             let mut rt = sess.rt();
             if rt.generation != generation {
                 return;
             }
             let expected = rt.closing_gen == Some(generation) || rt.interrupting;
             rt.is_live = false;
-            (rt.current.clone(), expected)
+            rt.clearing = None;
+            rt.configuring.clear();
+            let asked = rt.take_requests_without_turn();
+            (rt.current.clone(), expected, asked)
         };
+        self.withdraw(sess, asked);
         {
             // A crashed process leaves its Live in the slot.
             let mut live = sess.live.lock().await;
-            if sess.rt().generation == generation {
-                live.take();
+            let left = if sess.rt().generation == generation {
+                live.take()
+            } else {
+                None
+            };
+            // Its output ended, which does not prove that it did.
+            if let Some(l) = left
+                && l.close().await.is_err()
+            {
+                sess.rt().detach_failed = true;
             }
         }
         let Some(turn) = turn else { return };
@@ -1348,6 +1442,35 @@ impl Inner {
                 Some(Failure::new(FailureClass::Crashed, msg)),
                 None,
             );
+        }
+    }
+
+    /// Claude reported its permission mode. A process that is being stopped has no say any more.
+    fn follow_mode(&self, sess: &Arc<Sess>, mode: ClaudePermissionMode) {
+        let id = &sess.id;
+        if !sess.rt().is_live {
+            return;
+        }
+        let bypass = ClaudePermissionMode::BypassPermissions;
+        if mode == bypass
+            && let Ok(info) = self.info(id)
+            && !info.policy.claude_bypass_available
+            && info
+                .policy
+                .claude_permission_mode
+                .is_some_and(|m| m != bypass)
+        {
+            // Nobody chose it for this session, so no later start gets it.
+            return self.notice(
+                id,
+                None,
+                NoticeLevel::Warning,
+                "unexpected_bypass",
+                "Claude reports bypassPermissions, which this session was not started with. It is not kept.".into(),
+            );
+        }
+        if let Err(e) = self.record_setting(id, Setting::PermissionMode(mode)) {
+            eprintln!("auriga: failed to store the permission mode of {id}: {e}");
         }
     }
 
@@ -1381,10 +1504,26 @@ impl Inner {
                 }
             }
             DriverEvent::TurnBegan => self.adopt_turn(sess),
+            // `install` hands the process over before an event gets here.
+            DriverEvent::Cleared { .. } => {}
+            DriverEvent::NotCleared { message } => {
+                let clearing = sess.rt().clearing.take();
+                if let Some(c) = clearing {
+                    let _ = c.done.send(Err(message));
+                }
+            }
             DriverEvent::BackgroundTasks(n) => sess.rt().background = n,
-            DriverEvent::PermissionMode(mode) => {
-                if let Err(e) = self.record_setting(id, Setting::PermissionMode(mode)) {
-                    eprintln!("auriga: failed to store the permission mode of {id}: {e}");
+            DriverEvent::PermissionMode(mode) => self.follow_mode(sess, mode),
+            DriverEvent::Configured { key, result } => {
+                let stored = result.and_then(|setting| {
+                    self.record_setting(id, setting)
+                        .map_err(|e| Failure::new(FailureClass::ProviderError, e.to_string()))
+                });
+                if let Err(f) = &stored {
+                    eprintln!("auriga: a setting of {id} did not change: {f}");
+                }
+                if let Some(done) = sess.rt().configuring.remove(&key) {
+                    let _ = done.send(stored);
                 }
             }
             DriverEvent::ItemStarted(item) => {
@@ -1646,6 +1785,16 @@ impl Inner {
         if working {
             self.set_state(&sess.id, SessionState::Working, None);
         }
+    }
+
+    fn withdraw(&self, sess: &Arc<Sess>, asked: Vec<RequestId>) {
+        if asked.is_empty() {
+            return;
+        }
+        for rid in &asked {
+            self.cancel_request(rid);
+        }
+        self.set_state(&sess.id, SessionState::Idle, None);
     }
 
     fn cancel_request(&self, rid: &RequestId) {

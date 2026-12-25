@@ -140,6 +140,18 @@ async fn two_clients_share_sessions_and_replay() {
         }
         other => panic!("{other:?}"),
     }
+    for (method, p) in [
+        ("request.get", json!({"request_id": "req_x"})),
+        (
+            "session.configure",
+            json!({"session": "ses_x", "effort": "low"}),
+        ),
+    ] {
+        match b.call_value(method, p).await {
+            Err(ClientError::Rpc(e)) => assert_eq!(e.code, code::NOT_FOUND, "{method}"),
+            other => panic!("{other:?}"),
+        }
+    }
     match b.call_value("nope", json!({})).await {
         Err(ClientError::Rpc(e)) => assert_eq!(e.code, code::METHOD_NOT_FOUND),
         other => panic!("{other:?}"),
@@ -167,6 +179,7 @@ async fn strict_codex_capability_and_import_wire_are_explicit() {
     assert_eq!(
         status["capabilities"],
         json!([
+            "request.get.v1",
             "codex.strict_resume.v1",
             "codex.import_barrier.v1",
             "codex.history_commitment.v1",

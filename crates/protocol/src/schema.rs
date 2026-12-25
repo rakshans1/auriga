@@ -46,6 +46,8 @@ pub fn protocol_schema() -> Value {
         ImportResult,
         SessionCreateResult,
         SessionRef,
+        SessionClearParams,
+        SessionConfigureParams,
         SessionListParams,
         SessionListResult,
         SessionDetail,

@@ -75,6 +75,12 @@ process: auriga passes the current values again at every start. An unknown model
   per-turn difference.
 - `system/init` repeats every turn; the session id stays the same across `--resume` (no fork unless
   `--fork-session`).
+- `/clear` as a user message keeps the process, the model, the permission mode and background tasks, and opens
+  a new session (verified with 2.1.358): `conversation_reset` (its `new_conversation_id` is **not** the new
+  session id), `background_tasks_changed`, the `SessionStart:clear` hooks, `system/init` with the new
+  `session_id`, then an empty `result`. The process arguments keep the old id; Claude's note
+  `<config dir>/sessions/<pid>.json` has the new one. `session.clear` relies on this; an id that changes
+  without being asked for is still a lost session.
 - `--resume <unknown id>` prints a `result` (`error_during_execution`, `errors: ["No conversation
   found with session ID: …"]`) **before** answering `initialize`, then exits 1.
 - Read-only commands (`ls`, `find` without side effects, `pwd`) and Read are allowed without a

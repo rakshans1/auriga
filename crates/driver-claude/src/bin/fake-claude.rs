@@ -7,10 +7,17 @@
 //! - `ask`: asks an AskUserQuestion question and echoes the answer.
 //! - `background`: starts a background task, ends the turn, and begins a turn by itself when the
 //!   task finishes 400 ms later.
+//! - `/clear`: goes on in a new session with the same process, as claude 2.1.358 does.
+//!   `FAKE_CLAUDE_CLEAR=keep` stays in the old one, `=exit` ends the process instead, `=ask` has
+//!   background work ask permission and never answers, `=own` runs a turn of its own first, and a number
+//!   answers that many milliseconds late, also after stdin closed.
 //! - anything else: replies `echo: <text>`.
 //!
 //! `--resume <id>` with `FAKE_CLAUDE_LOSE_RESUME=1` fails like a missing conversation.
 //! `FAKE_CLAUDE_OTHER_ID=1` answers with another session id than the resumed one.
+//! `FAKE_CLAUDE_NOTE=1` keeps `$HOME/.claude/sessions/<pid>.json` with the open session.
+//! `FAKE_CLAUDE_SETTING=late` confirms a changed setting only when the next message arrives, `=other`
+//! confirms the permission mode `default` whatever was asked.
 //! `FAKE_CLAUDE_LOG=<file>` appends every stdin line.
 
 use serde_json::{Value, json};
@@ -27,6 +34,8 @@ struct Fake {
     due: Option<Instant>,
     mode: String,
     bypass: bool,
+    /// A confirmation that is held back.
+    late: Option<(String, Value)>,
 }
 
 fn out(v: Value) {
@@ -53,6 +62,9 @@ impl Fake {
         if let Some(f) = &mut self.log {
             let _ = writeln!(f, "{v}");
         }
+        if let Some((id, response)) = self.late.take() {
+            self.control_ok(&id, response);
+        }
         Some(v)
     }
 
@@ -60,6 +72,18 @@ impl Fake {
         out(
             json!({"type":"control_response","response":{"subtype":"success","request_id":id,"response":response}}),
         );
+    }
+
+    fn confirm(&mut self, id: &str, mut response: Value) {
+        match std::env::var("FAKE_CLAUDE_SETTING").as_deref() {
+            Ok("late") => self.late = Some((id.to_owned(), response)),
+            Ok("other") if response.get("mode").is_some() => {
+                self.mode = "default".into();
+                response["mode"] = json!(self.mode);
+                self.control_ok(id, response);
+            }
+            _ => self.control_ok(id, response),
+        }
     }
 
     /// Handle a control request that is not a permission answer. Returns true on interrupt.
@@ -81,15 +105,15 @@ impl Fake {
                     self.control_err(&id, "bypass_not_launched");
                 } else {
                     self.mode = mode;
-                    self.control_ok(&id, json!({"mode": self.mode}));
+                    self.confirm(&id, json!({"mode": self.mode}));
                     self.status();
                 }
             }
             Some("set_model") if m["request"]["model"] == "no-such-model" => {
                 self.control_err(&id, "not_found")
             }
-            Some("set_model") => self.control_ok(&id, json!({"model": m["request"]["model"]})),
-            Some("apply_flag_settings") => self.control_ok(&id, json!({})),
+            Some("set_model") => self.confirm(&id, json!({"model": m["request"]["model"]})),
+            Some("apply_flag_settings") => self.confirm(&id, json!({})),
             _ => self.control_err(&id, "unsupported"),
         }
         false
@@ -104,6 +128,56 @@ impl Fake {
     fn status(&self) {
         out(
             json!({"type":"system","subtype":"status","status":null,"permissionMode":self.mode,"session_id":self.session}),
+        );
+    }
+
+    /// What claude records about its own process.
+    fn note(&self) {
+        let (Ok(_), Ok(home)) = (std::env::var("FAKE_CLAUDE_NOTE"), std::env::var("HOME")) else {
+            return;
+        };
+        let pid = std::process::id();
+        let start = std::process::Command::new("/bin/ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .unwrap();
+        let start = String::from_utf8_lossy(&start.stdout).trim().to_owned();
+        let dir = std::path::Path::new(&home).join(".claude/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = json!({"pid":pid,"sessionId":self.session,"procStart":start});
+        std::fs::write(dir.join(format!("{pid}.json")), note.to_string()).unwrap();
+    }
+
+    fn clear(&mut self, uuid: &str) {
+        let how = std::env::var("FAKE_CLAUDE_CLEAR").unwrap_or_default();
+        match how.as_str() {
+            "keep" => {
+                self.init();
+                return self.result(uuid, true, "completed", "cannot clear now");
+            }
+            "exit" => std::process::exit(3),
+            "ask" => {
+                out(
+                    json!({"type":"control_request","request_id":"perm-bg","request":{"subtype":"can_use_tool","tool_name":"Write","input":{},"tool_use_id":"toolu_bg"}}),
+                );
+                return;
+            }
+            "own" => self.own_turn(),
+            _ => std::thread::sleep(Duration::from_millis(how.parse().unwrap_or(0))),
+        }
+        out(
+            json!({"type":"conversation_reset","session_id":self.session,"new_conversation_id":"not-the-session","trigger":"clear","user_message_uuid":uuid}),
+        );
+        self.tasks(usize::from(self.due.is_some()));
+        self.n += 1;
+        self.session = format!("cleared-{}-{}", std::process::id(), self.n);
+        self.note();
+        self.init();
+        let u = self.uuid();
+        out(
+            json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"session_id":self.session,"total_cost_usd":0.001,"usage":{},"uuid":u,"result":""}),
         );
     }
 
@@ -341,6 +415,7 @@ fn main() {
         n: 0,
         log,
         due: None,
+        late: None,
         mode: args
             .iter()
             .position(|a| a == "--permission-mode")
@@ -351,6 +426,7 @@ fn main() {
             .iter()
             .any(|a| a == "bypassPermissions" || a == "--allow-dangerously-skip-permissions"),
     };
+    f.note();
     if let Ok(argv) = std::env::var("FAKE_CLAUDE_ARGV_LOG") {
         let _ = std::fs::write(argv, args.join("\n"));
     }
@@ -378,7 +454,11 @@ fn main() {
                     .unwrap_or_default()
                     .to_owned();
                 let uuid = m["uuid"].as_str().unwrap_or_default().to_owned();
-                f.turn(&text, &uuid);
+                if text == "/clear" {
+                    f.clear(&uuid);
+                } else {
+                    f.turn(&text, &uuid);
+                }
             }
             _ => {}
         }

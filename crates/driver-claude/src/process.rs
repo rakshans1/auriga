@@ -1,6 +1,7 @@
 //! One claude process speaking newline-delimited JSON on stdin/stdout, with the SDK control
 //! protocol multiplexed in: our `control_request`s are answered by `control_response`s that
-//! echo the `request_id`; everything else is forwarded raw.
+//! echo the `request_id`; everything else is forwarded raw, in order, also a response that no
+//! `control` call waits for.
 
 use auriga_protocol::{Failure, FailureClass};
 use serde_json::{Value, json};
@@ -125,8 +126,8 @@ pub(crate) fn spawn(
                             .to_owned())
                     };
                     let _ = w.send(res);
+                    continue;
                 }
-                continue;
             }
             if raw_tx.send(v).is_err() {
                 break;

@@ -36,6 +36,7 @@ the Rust types disagree, the types win and this page is a bug.
 | `session.get` | `{session}` | `{session: SessionInfo, pending: Request[]}` | One session and its pending requests. |
 | `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. A continued session refuses while anything runs, and answers only once the process is gone. |
 | `session.configure` | `{session, model \| effort \| claude_permission_mode}` | `SessionInfo` | Changes one setting, now and for later starts. See [Policy](#policy). |
+| `session.clear` | `{session, labels?}` | `SessionInfo` | Opens a new conversation in the CLI process of a continued session. Returns the session that has the process now; the given one ends. See [Continued sessions](#continued-sessions). |
 | `session.fork` | `{session}` | – | Not implemented yet (`not_implemented`). |
 | `turn.start` | `{session, input: {text, images?}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
 | `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in; Codex: `turn/steer`). Starts a turn when idle. |
@@ -116,7 +117,8 @@ Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to
 from the provider's own terminal UI. `daemon.status.capabilities` lists `claude.continue.v1` when the
 daemon supports it. **The caller must first stop every other process that has the session open.** Two
 writers damage the history. Auriga looks too, before it starts a CLI on the session: while another process
-names the session in its arguments, the call fails. It cannot see one that does not name it.
+has it open, by its arguments or by Claude's own note of the running process
+(`<config dir>/sessions/<pid>.json`), the call fails. It cannot see one that does neither.
 
 - The CLI is opened first. If the resume fails, the call fails and no session is recorded.
 - The native id never changes. Where another session would start fresh with a summary (`resume_lost`),
@@ -130,6 +132,15 @@ names the session in its arguments, the call fails. It cannot see one that does 
 - `session.configure` changes its model, effort or `claude_permission_mode` while it runs.
 - `session.close` gives the native session back. It refuses during a turn, with a pending request or
   with background work, and succeeds only when the process is gone. The auriga session then stays `ended`.
+- `session.clear` (`claude.clear.v1` in `daemon.status.capabilities`) does what `/clear` does in the
+  provider's own UI: the same process goes on with a new, empty conversation. That process and its
+  background work move to a new auriga session, with the same folder, account, model, effort, policy and
+  environment, the given labels and the new native id. The old session becomes `ended` in the same step,
+  and its conversation can be continued again. It refuses during a turn or with a pending request. A message
+  sent to the old session meanwhile is refused and not recorded. If the CLI stays in its conversation, the
+  call fails and nothing changed. If it does not answer in 30 seconds, the process is stopped, the call fails
+  once it is gone, and the old session resumes on its next turn. A daemon that dies during the call leaves
+  the old session. After it, find the new one by its labels if the answer was lost.
 
 ### States
 
@@ -169,10 +180,11 @@ The session state has five possible values.
   Claude's own UI and should ask neither more nor less than there. It is kept for resumes, and follows
   Claude: when an answer changes the mode (an approved plan, a rule for the session), the policy holds the new one.
 - `session.configure {session, model | effort | claude_permission_mode}` (Claude only, `claude.live_settings.v1`) changes one
-  setting, also during a turn. A running CLI confirms the change before it is stored; when it refuses or does not answer,
-  the call fails and the stored value stays. Without a running CLI the value is stored for the next start, and an unknown
+  setting, also during a turn. A running CLI confirms the change before it is stored, and the stored mode is
+  the one it says is in effect. When it refuses, the call fails and the stored value stays. When it has not answered after
+  10 s the call fails too, but a later confirmation still counts: `session.settings` tells. Without a running CLI the value is stored for the next start, and an unknown
   model shows only then. `bypassPermissions` is refused unless the session has it or had it before
-  (`claude_bypass_available`), as in Claude's own UI. Who may ask for a freer mode is the client's rule, not auriga's.
+  (`claude_bypass_available`, which a client may also give at `session.create`), as in Claude's own UI. Who may ask for a freer mode is the client's rule, not auriga's.
 - `allow_dirs` → `--add-dir`. `network: false` → `--disallowedTools WebFetch WebSearch`.
 - `allow_api_keys: false` (default) strips `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, `XAI_API_KEY`, … and any `*_API_KEY` from the CLI's environment, so it runs on the
@@ -192,13 +204,16 @@ Every event:
 | `at` | RFC 3339 UTC with milliseconds. |
 | `type` | One of the types below; the remaining fields depend on it. |
 
+Later versions add types: a client passes over one it does not know. An older daemon cannot replay a data directory in
+which a newer one stored such an event.
+
 | type | fields | |
 | --- | --- | --- |
 | `session.created` | `info: SessionInfo` | Always `seq` 1. |
 | `session.state` | `state`, `limited?` | |
 | `session.native` | `native_id`, `model?` | The provider's session id is known, or changed (lost resume). |
 | `session.settings` | `model?`, `effort?`, `claude_permission_mode?` | One of them changed. Holds the current value of each. |
-| `session.notice` | `level` (`info`/`warning`/`error`), `code`, `message` | Codes: `resume_lost`, `idle_stopped`, `evicted`, `stopped`, `daemon_restarted`, `steered`, `api_retry`, `compacted`. |
+| `session.notice` | `level` (`info`/`warning`/`error`), `code`, `message` | Codes: `resume_lost`, `idle_stopped`, `evicted`, `stopped`, `daemon_restarted`, `steered`, `api_retry`, `compacted`, `unexpected_bypass`. |
 | `turn.started` | `input` | |
 | `item.started` | `item` | |
 | `item.delta` | `item_id`, `field` (`text` / `output`), `delta` | Append `delta` to the item's `text` (message, reasoning) or `output` (command, tool). |

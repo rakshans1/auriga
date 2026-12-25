@@ -109,7 +109,10 @@ pub fn session_args(spec: &SessionSpec) -> Vec<String> {
     ]);
     // Only makes the mode available; the session runs in the one above.
     if spec.policy.claude_bypass_available
-        && spec.policy.claude_permission_mode != Some(ClaudePermissionMode::BypassPermissions)
+        && spec
+            .policy
+            .claude_permission_mode
+            .is_some_and(|m| m != ClaudePermissionMode::BypassPermissions)
     {
         a.push("--allow-dangerously-skip-permissions".into());
     }
@@ -301,6 +304,10 @@ impl Driver for ClaudeDriver {
         }
     }
 
+    fn clears_sessions(&self) -> bool {
+        true
+    }
+
     async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure> {
         let mut env = spec.env.clone();
         account_env(&spec.account, &mut env);
@@ -308,14 +315,19 @@ impl Driver for ClaudeDriver {
         let args = session_args(&spec);
         let (proc, mut raw, _resp, buffered) = start(&bin, &args, &spec.cwd, &env).await?;
 
-        let mapper = Arc::new(Mutex::new(Mapper::new()));
+        let mapper = Arc::new(Mutex::new(Mapper::resuming(spec.resume.clone())));
         let perms: Arc<Mutex<HashMap<String, PendingPermission>>> = Arc::default();
+        let asked: Arc<Mutex<HashMap<String, Setting>>> = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
-        let (m2, p2) = (mapper.clone(), perms.clone());
+        let (m2, p2, a2) = (mapper.clone(), perms.clone(), asked.clone());
         let mut exited = proc.exit_watch();
         let stderr = proc.stderr_handle();
         tokio::spawn(async move {
             let handle = |m: Value| -> bool {
+                if m.get("type").and_then(Value::as_str) == Some("control_response") {
+                    let answer = configured(&m, &mut a2.lock().unwrap_or_else(|e| e.into_inner()));
+                    return answer.is_none_or(|e| tx.send(e).is_ok());
+                }
                 let (events, perm) = m2.lock().unwrap_or_else(|e| e.into_inner()).on_message(&m);
                 if let Some((k, p)) = perm {
                     p2.lock().unwrap_or_else(|e| e.into_inner()).insert(k, p);
@@ -346,6 +358,7 @@ impl Driver for ClaudeDriver {
                 proc,
                 mapper,
                 perms,
+                asked,
             }),
             events: rx,
         })
@@ -423,10 +436,40 @@ fn inline_block(image: &ImageInput) -> Value {
     })
 }
 
+/// The answer to a setting that was asked for. Claude names the permission mode that is in effect
+/// now, which need not be the one asked for.
+fn configured(m: &Value, asked: &mut HashMap<String, Setting>) -> Option<DriverEvent> {
+    let r = m.get("response")?;
+    let key = r.get("request_id").and_then(Value::as_str)?;
+    let setting = asked.remove(key)?;
+    let result = if r.get("subtype").and_then(Value::as_str) == Some("success") {
+        let mode = r.pointer("/response/mode").cloned();
+        Ok(match (setting, mode) {
+            (Setting::PermissionMode(m), Some(now)) => {
+                Setting::PermissionMode(serde_json::from_value(now).unwrap_or(m))
+            }
+            (setting, _) => setting,
+        })
+    } else {
+        Err(Failure::new(
+            FailureClass::ProviderError,
+            r.get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("claude refused the change"),
+        ))
+    };
+    Some(DriverEvent::Configured {
+        key: key.to_owned(),
+        result,
+    })
+}
+
 struct ClaudeLive {
     proc: process::Proc,
     mapper: Arc<Mutex<Mapper>>,
     perms: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    /// Settings that claude was asked for and has not answered, by request id.
+    asked: Arc<Mutex<HashMap<String, Setting>>>,
 }
 
 impl ClaudeLive {
@@ -488,7 +531,7 @@ impl Live for ClaudeLive {
         }))
     }
 
-    async fn configure(&mut self, setting: &Setting) -> Result<(), Failure> {
+    async fn configure(&mut self, key: &str, setting: &Setting) -> Result<(), Failure> {
         let request = match setting {
             Setting::Model(m) => json!({ "subtype": "set_model", "model": m }),
             Setting::Effort(e) => {
@@ -498,7 +541,24 @@ impl Live for ClaudeLive {
                 json!({ "subtype": "set_permission_mode", "mode": m.as_str() })
             }
         };
-        self.proc.control(request).await.map(|_| ())
+        let asked = || self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        asked().insert(key.to_owned(), setting.clone());
+        let sent = self
+            .proc
+            .send(&json!({ "type": "control_request", "request_id": key, "request": request }));
+        if sent.is_err() {
+            asked().remove(key);
+        }
+        sent
+    }
+
+    async fn clear(&mut self) -> Result<(), Failure> {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        self.mapper
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent_clear(uuid.clone());
+        self.proc.send(&user_message("/clear", &uuid))
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), Failure> {

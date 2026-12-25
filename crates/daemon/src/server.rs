@@ -207,6 +207,10 @@ impl Server {
             "session.get" => ok(m.get_session(&params::<SessionRef>(p)?.session)?),
             "session.close" => ok(m.close_session(&params::<SessionRef>(p)?.session).await?),
             "session.configure" => ok(m.configure_session(params(p)?).await?),
+            "session.clear" => {
+                let p: SessionClearParams = params(p)?;
+                ok(m.clear_session(&p.session, p.labels).await?)
+            }
             "session.fork" => Err(RpcError::not_implemented(
                 "session.fork is planned (continue a session on another provider with a summary)",
             )),

@@ -314,6 +314,7 @@ fn args_map_policy() {
             network: false,
             always_ask: vec![],
             claude_permission_mode: None,
+            claude_bypass_available: true,
             allow_api_keys: false,
         }),
         account: rpc::Account {
@@ -330,6 +331,11 @@ fn args_map_policy() {
     own.policy = auriga_core::policy::effective(&own.policy);
     let j = session_args(&own).join(" ");
     assert!(j.contains("--permission-mode bypassPermissions") && !j.contains("--settings"));
+    // Bypass is made available only next to another mode of Claude's own.
+    assert!(!j.contains("dangerously"));
+    own.policy.claude_permission_mode = Some(ClaudePermissionMode::Default);
+    own.policy.claude_bypass_available = true;
+    assert!(session_args(&own).contains(&"--allow-dangerously-skip-permissions".to_string()));
 
     let a = session_args(&spec);
     let j = a.join(" ");
@@ -337,7 +343,7 @@ fn args_map_policy() {
         "-p --add-dir /extra --disallowedTools WebFetch WebSearch --input-format stream-json"
     ));
     assert!(j.contains("--permission-prompt-tool stdio"));
-    assert!(j.contains("--permission-mode acceptEdits"));
+    assert!(j.contains("--permission-mode acceptEdits") && !j.contains("dangerously"));
     assert!(j.contains("--model haiku"));
     assert!(j.contains("--resume abc"));
     let settings = &a[a.iter().position(|x| x == "--settings").unwrap() + 1];
