@@ -36,6 +36,9 @@ process: auriga passes the current values again at every start. An unknown model
 `bypassPermissions` answers `bypass_not_launched` unless the process was started in that mode or with
 `--allow-dangerously-skip-permissions`.
 
+`CLAUDE_CODE_EFFORT_LEVEL` in a session's environment wins over `--effort` and over a live change, and Claude still confirms
+the change. The `effort` of an assistant row in the transcript is what was used; a model without effort levels writes none.
+
 `PermissionResult` (the answer to `can_use_tool`):
 
 | decision | response |
