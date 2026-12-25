@@ -44,6 +44,9 @@ pub struct ManagerConfig {
     pub idle_timeout: Duration,
     /// How long an interrupt may take before the process is killed.
     pub interrupt_timeout: Duration,
+    /// How long the CLI may take to open a new conversation before it is stopped. Its own hooks
+    /// run in this time.
+    pub clear_timeout: Duration,
     /// Soft cap on live processes: when reached, the least recently active idle process is
     /// stopped before a new one starts.
     pub max_live: usize,
@@ -60,6 +63,7 @@ impl ManagerConfig {
             consumer: "auriga".into(),
             idle_timeout: Duration::from_secs(300),
             interrupt_timeout: Duration::from_secs(10),
+            clear_timeout: Duration::from_secs(30),
             max_live: 16,
             path: None,
             base_env: None,
@@ -115,6 +119,8 @@ struct Rt {
     /// A continued session keeps its process while idle, as the CLI's own UI does: work the CLI
     /// scheduled for later exists only in that process.
     keep: bool,
+    /// The CLI was asked for a new conversation and has not answered yet.
+    clearing: Option<continued::Clearing>,
 }
 
 impl Rt {
@@ -431,6 +437,23 @@ impl SessionManager {
         self.inner.info(id)
     }
 
+    /// Open a new conversation in the CLI process of a continued session. The process goes to a
+    /// new session, which is returned, and this one ends with its conversation intact.
+    pub async fn clear_session(
+        &self,
+        id: &SessionId,
+        labels: BTreeMap<String, String>,
+    ) -> Result<SessionInfo> {
+        let info = self.inner.info(id)?;
+        if !info.continued || !self.inner.driver(&info.provider)?.clears_sessions() {
+            return Err(CoreError::InvalidState(
+                "only a continued Claude session can be cleared; create a new one instead".into(),
+            ));
+        }
+        let sess = self.inner.sess(id)?;
+        self.inner.clear_continued(&sess, labels).await
+    }
+
     pub async fn start_turn(&self, id: &SessionId, input: Input) -> Result<TurnStartResult> {
         let input = self.prepare_turn(id, input).await?;
         self.inner.clone().start_turn(id, input, false).await
@@ -606,6 +629,9 @@ impl SessionManager {
             }
             if provider.as_str() == "claude" {
                 out.push("claude.permission_mode.v1".into());
+            }
+            if driver.clears_sessions() {
+                out.push(format!("{provider}.clear.v1"));
             }
             if driver.supports_strict_resume() {
                 for feature in [
@@ -1095,13 +1121,21 @@ impl Inner {
         };
         *live = Some(opened.live);
         let inner = self.clone();
-        let sess2 = sess.clone();
+        let mut sess = sess.clone();
+        let mut generation = generation;
         let mut events = opened.events;
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                inner.on_driver_event(&sess2, generation, ev).await;
+                if let DriverEvent::Cleared { native_id } = ev {
+                    // The process and everything it says from here on belong to another session.
+                    if let Some(next) = inner.hand_over(&sess, generation, &native_id).await {
+                        (sess, generation) = next;
+                    }
+                    continue;
+                }
+                inner.on_driver_event(&sess, generation, ev).await;
             }
-            inner.on_exit(&sess2, generation, None).await;
+            inner.on_exit(&sess, generation, None).await;
         });
     }
 
@@ -1154,6 +1188,7 @@ impl Inner {
                 rt.closing_gen = Some(rt.generation);
             }
             rt.is_live = false;
+            rt.clearing = None;
             l
         };
         if let Err(f) = l.close().await {
@@ -1206,6 +1241,7 @@ impl Inner {
             }
             let expected = rt.closing_gen == Some(generation) || rt.interrupting;
             rt.is_live = false;
+            rt.clearing = None;
             (rt.current.clone(), expected)
         };
         {
@@ -1268,6 +1304,14 @@ impl Inner {
                 }
             }
             DriverEvent::TurnBegan => self.adopt_turn(sess),
+            // `install` hands the process over before an event gets here.
+            DriverEvent::Cleared { .. } => {}
+            DriverEvent::NotCleared { message } => {
+                let clearing = sess.rt().clearing.take();
+                if let Some(c) = clearing {
+                    let _ = c.done.send(Err(message));
+                }
+            }
             DriverEvent::BackgroundTasks(n) => sess.rt().background = n,
             DriverEvent::ItemStarted(item) => {
                 self.emit(id, t, EventBody::ItemStarted { item });

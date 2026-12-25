@@ -7,10 +7,14 @@
 //! - `ask`: asks an AskUserQuestion question and echoes the answer.
 //! - `background`: starts a background task, ends the turn, and begins a turn by itself when the
 //!   task finishes 400 ms later.
+//! - `/clear`: goes on in a new session with the same process, as claude 2.1.358 does.
+//!   `FAKE_CLAUDE_CLEAR=keep` stays in the old one, `=exit` ends the process instead, and a number
+//!   answers that many milliseconds late, also after stdin closed.
 //! - anything else: replies `echo: <text>`.
 //!
 //! `--resume <id>` with `FAKE_CLAUDE_LOSE_RESUME=1` fails like a missing conversation.
 //! `FAKE_CLAUDE_OTHER_ID=1` answers with another session id than the resumed one.
+//! `FAKE_CLAUDE_NOTE=1` keeps `$HOME/.claude/sessions/<pid>.json` with the open session.
 //! `FAKE_CLAUDE_LOG=<file>` appends every stdin line.
 
 use serde_json::{Value, json};
@@ -79,6 +83,49 @@ impl Fake {
             _ => out(json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"unsupported"}})),
         }
         false
+    }
+
+    /// What claude records about its own process.
+    fn note(&self) {
+        let (Ok(_), Ok(home)) = (std::env::var("FAKE_CLAUDE_NOTE"), std::env::var("HOME")) else {
+            return;
+        };
+        let pid = std::process::id();
+        let start = std::process::Command::new("/bin/ps")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .output()
+            .unwrap();
+        let start = String::from_utf8_lossy(&start.stdout).trim().to_owned();
+        let dir = std::path::Path::new(&home).join(".claude/sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = json!({"pid":pid,"sessionId":self.session,"procStart":start});
+        std::fs::write(dir.join(format!("{pid}.json")), note.to_string()).unwrap();
+    }
+
+    fn clear(&mut self, uuid: &str) {
+        let how = std::env::var("FAKE_CLAUDE_CLEAR").unwrap_or_default();
+        match how.as_str() {
+            "keep" => {
+                self.init();
+                return self.result(uuid, true, "completed", "cannot clear now");
+            }
+            "exit" => std::process::exit(3),
+            _ => std::thread::sleep(Duration::from_millis(how.parse().unwrap_or(0))),
+        }
+        out(
+            json!({"type":"conversation_reset","session_id":self.session,"new_conversation_id":"not-the-session","trigger":"clear","user_message_uuid":uuid}),
+        );
+        self.tasks(usize::from(self.due.is_some()));
+        self.n += 1;
+        self.session = format!("cleared-{}-{}", std::process::id(), self.n);
+        self.note();
+        self.init();
+        let u = self.uuid();
+        out(
+            json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"session_id":self.session,"total_cost_usd":0.001,"usage":{},"uuid":u,"result":""}),
+        );
     }
 
     fn init(&mut self) {
@@ -310,6 +357,7 @@ fn main() {
         log,
         due: None,
     };
+    f.note();
     if let Ok(argv) = std::env::var("FAKE_CLAUDE_ARGV_LOG") {
         let _ = std::fs::write(argv, args.join("\n"));
     }
@@ -337,7 +385,11 @@ fn main() {
                     .unwrap_or_default()
                     .to_owned();
                 let uuid = m["uuid"].as_str().unwrap_or_default().to_owned();
-                f.turn(&text, &uuid);
+                if text == "/clear" {
+                    f.clear(&uuid);
+                } else {
+                    f.turn(&text, &uuid);
+                }
             }
             _ => {}
         }

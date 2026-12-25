@@ -89,6 +89,15 @@ pub enum DriverEvent {
     },
     /// The CLI began a turn nobody sent, for example because a background task finished.
     TurnBegan,
+    /// The CLI left its conversation for a new, empty one, as [`Live::clear`] asked. Every event
+    /// after this one belongs to the new conversation.
+    Cleared {
+        native_id: String,
+    },
+    /// The CLI answered [`Live::clear`] and is still in the same conversation.
+    NotCleared {
+        message: String,
+    },
     /// How many background tasks the CLI is running now.
     BackgroundTasks(u32),
     /// The running turn ended.
@@ -130,6 +139,11 @@ pub trait Driver: Send + Sync {
 
     /// Whether `open` can continue a native session that something else created.
     fn continues_sessions(&self) -> bool {
+        false
+    }
+
+    /// Whether its sessions implement [`Live::clear`].
+    fn clears_sessions(&self) -> bool {
         false
     }
 
@@ -184,6 +198,15 @@ pub trait Live: Send {
 
     /// Answer the request the driver raised as `key`.
     async fn respond(&mut self, key: &str, decision: &Decision) -> Result<(), Failure>;
+
+    /// Ask the CLI to go on with a new, empty conversation in the same process. Returns once the
+    /// CLI was asked; [`DriverEvent::Cleared`] or [`DriverEvent::NotCleared`] tells the outcome.
+    async fn clear(&mut self) -> Result<(), Failure> {
+        Err(Failure::new(
+            FailureClass::ProviderError,
+            "this CLI cannot clear a conversation",
+        ))
+    }
 
     /// Stop the process. The event channel closes after [`DriverEvent::Exited`].
     async fn close(self: Box<Self>) -> Result<(), Failure>;

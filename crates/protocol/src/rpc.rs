@@ -239,6 +239,12 @@ pub const METHODS: &[(&str, &str, &str, &str)] = &[
         "Interrupt, stop the process, mark ended.",
     ),
     (
+        "session.clear",
+        "SessionClearParams",
+        "SessionInfo",
+        "Open a new conversation in the CLI process of a continued session. Returns the session that has the process now; this one ends.",
+    ),
+    (
         "session.fork",
         "SessionRef",
         "SessionInfo",
@@ -481,6 +487,14 @@ pub struct SessionCreateResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SessionRef {
     pub session: SessionId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionClearParams {
+    pub session: SessionId,
+    /// Labels of the new session. Those of the cleared one are not copied.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]

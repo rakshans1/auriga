@@ -281,6 +281,16 @@ impl Store {
         Ok(())
     }
 
+    /// The process of `old` now belongs to `new`. Both rows change or none does, so a daemon that
+    /// dies here never leaves two sessions with one process.
+    pub fn hand_over(&self, old: &SessionId, new: &SessionInfo) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        self.insert_session_row(new)?;
+        self.set_session_state(old, SessionState::Ended, None, &new.created_at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Fence a send before contacting Codex, or publish its verified successor.
     /// A stale manager must never overwrite another writer or a released session.
     pub fn update_history(
@@ -1472,6 +1482,25 @@ mod tests {
                 (Ok(()), Err(StoreError::NativeOwned)) | (Err(StoreError::NativeOwned), Ok(()))
             ));
         });
+    }
+
+    #[test]
+    fn a_hand_over_changes_both_sessions_or_none() {
+        let store = Store::open_in_memory().unwrap();
+        let state = |id: &str| store.get_session(&id.into()).unwrap().unwrap().state;
+        store.insert_session(&session("ses_old")).unwrap();
+        store.insert_session(&session("ses_taken")).unwrap();
+        assert!(
+            store
+                .hand_over(&"ses_old".into(), &session("ses_taken"))
+                .is_err()
+        );
+        assert_ne!(state("ses_old"), SessionState::Ended);
+        store
+            .hand_over(&"ses_old".into(), &session("ses_new"))
+            .unwrap();
+        assert_eq!(state("ses_old"), SessionState::Ended);
+        assert_ne!(state("ses_new"), SessionState::Ended);
     }
 
     #[test]

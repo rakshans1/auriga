@@ -2347,6 +2347,24 @@
       ],
       "type": "object"
     },
+    "SessionClearParams": {
+      "properties": {
+        "labels": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Labels of the new session. Those of the cleared one are not copied.",
+          "type": "object"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
     "SessionCreateParams": {
       "properties": {
         "account": {
@@ -3165,6 +3183,12 @@
       "result": "SessionInfo"
     },
     {
+      "doc": "Open a new conversation in the CLI process of a continued session. Returns the session that has the process now; this one ends.",
+      "method": "session.clear",
+      "params": "SessionClearParams",
+      "result": "SessionInfo"
+    },
+    {
       "doc": "Not implemented yet (returns not_implemented).",
       "method": "session.fork",
       "params": "SessionRef",
@@ -3261,6 +3285,7 @@
     "RespondParams",
     "RespondResult",
     "RpcError",
+    "SessionClearParams",
     "SessionCreateParams",
     "SessionCreateResult",
     "SessionDetail",

@@ -35,6 +35,7 @@ the Rust types disagree, the types win and this page is a bug.
 | `session.list` | `{provider?, states?, labels?, limit?}` | `{sessions: SessionInfo[]}` | Newest first. Every given label must match. |
 | `session.get` | `{session}` | `{session: SessionInfo, pending: Request[]}` | One session and its pending requests. |
 | `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. A continued session refuses while anything runs, and answers only once the process is gone. |
+| `session.clear` | `{session, labels?}` | `SessionInfo` | Opens a new conversation in the CLI process of a continued session. Returns the session that has the process now; the given one ends. See [Continued sessions](#continued-sessions). |
 | `session.fork` | `{session}` | – | Not implemented yet (`not_implemented`). |
 | `turn.start` | `{session, input: {text, images?}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
 | `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in; Codex: `turn/steer`). Starts a turn when idle. |
@@ -114,7 +115,8 @@ Standard JSON-RPC codes plus auriga's; `error.data.reason` is the stable name to
 from the provider's own terminal UI. `daemon.status.capabilities` lists `claude.continue.v1` when the
 daemon supports it. **The caller must first stop every other process that has the session open.** Two
 writers damage the history. Auriga looks too, before it starts a CLI on the session: while another process
-names the session in its arguments, the call fails. It cannot see one that does not name it.
+has it open, by its arguments or by Claude's own note of the running process
+(`<config dir>/sessions/<pid>.json`), the call fails. It cannot see one that does neither.
 
 - The CLI is opened first. If the resume fails, the call fails and no session is recorded.
 - The native id never changes. Where another session would start fresh with a summary (`resume_lost`),
@@ -127,6 +129,15 @@ names the session in its arguments, the call fails. It cannot see one that does 
   lives only there. It starts again on the next turn after a daemon restart.
 - `session.close` gives the native session back. It refuses during a turn, with a pending request or
   with background work, and succeeds only when the process is gone. The auriga session then stays `ended`.
+- `session.clear` (`claude.clear.v1` in `daemon.status.capabilities`) does what `/clear` does in the
+  provider's own UI: the same process goes on with a new, empty conversation. That process and its
+  background work move to a new auriga session, with the same folder, account, model, effort, policy and
+  environment, the given labels and the new native id. The old session becomes `ended` in the same step,
+  and its conversation can be continued again. It refuses during a turn or with a pending request. A message
+  sent to the old session meanwhile is refused and not recorded. If the CLI stays in its conversation, the
+  call fails and nothing changed. If it does not answer in 30 seconds, the process is stopped, the call fails
+  once it is gone, and the old session resumes on its next turn. A daemon that dies during the call leaves
+  the old session. After it, find the new one by its labels if the answer was lost.
 
 ### States
 

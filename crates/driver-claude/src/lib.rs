@@ -276,6 +276,10 @@ impl Driver for ClaudeDriver {
         true
     }
 
+    fn clears_sessions(&self) -> bool {
+        true
+    }
+
     async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure> {
         let mut env = spec.env.clone();
         account_env(&spec.account, &mut env);
@@ -283,7 +287,7 @@ impl Driver for ClaudeDriver {
         let args = session_args(&spec);
         let (proc, mut raw, _resp, buffered) = start(&bin, &args, &spec.cwd, &env).await?;
 
-        let mapper = Arc::new(Mutex::new(Mapper::new()));
+        let mapper = Arc::new(Mutex::new(Mapper::resuming(spec.resume.clone())));
         let perms: Arc<Mutex<HashMap<String, PendingPermission>>> = Arc::default();
         let (tx, rx) = mpsc::unbounded_channel();
         let (m2, p2) = (mapper.clone(), perms.clone());
@@ -461,6 +465,15 @@ impl Live for ClaudeLive {
             "type": "control_response",
             "response": { "subtype": "success", "request_id": key, "response": response },
         }))
+    }
+
+    async fn clear(&mut self) -> Result<(), Failure> {
+        let uuid = uuid::Uuid::new_v4().to_string();
+        self.mapper
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sent_clear(uuid.clone());
+        self.proc.send(&user_message("/clear", &uuid))
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), Failure> {

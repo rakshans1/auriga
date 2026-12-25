@@ -29,6 +29,13 @@ pub struct PendingPermission {
     pub tool_use_id: Option<String>,
 }
 
+/// A `/clear` that was sent and not answered yet.
+struct Clear {
+    uuid: String,
+    /// The conversation claude opened for it.
+    opened: Option<String>,
+}
+
 #[derive(Default)]
 pub struct Mapper {
     /// (api message id, block index) → open streaming block.
@@ -44,6 +51,7 @@ pub struct Mapper {
     turn_open: bool,
     last_rejection: Option<RateLimit>,
     session_id: Option<String>,
+    clear: Option<Clear>,
     /// claude's `total_cost_usd` is cumulative per process; turns report the difference.
     cost_so_far: f64,
 }
@@ -53,7 +61,15 @@ impl Mapper {
         Self::default()
     }
 
-    /// The native session id, once `system/init` was seen.
+    /// A mapper for a process that resumes this session.
+    pub fn resuming(session_id: Option<String>) -> Self {
+        Self {
+            session_id,
+            ..Self::default()
+        }
+    }
+
+    /// The native session id: the resumed one, or once `system/init` was seen.
     pub fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }
@@ -64,6 +80,12 @@ impl Mapper {
         // A steer can reach claude just after its turn ended. Claude then runs it as a turn
         // of its own, which `init` announces.
         self.turn_open |= !steer;
+    }
+
+    /// `/clear` was written to the CLI. Its answer is no turn: claude opens a new conversation,
+    /// names it in `init`, and sends an empty `result`.
+    pub fn sent_clear(&mut self, uuid: String) {
+        self.clear = Some(Clear { uuid, opened: None });
     }
 
     /// Map one stdout message (not a control_response). Returns the events and, for a
@@ -95,6 +117,15 @@ impl Mapper {
     fn on_system(&mut self, m: &Value, out: &mut Vec<DriverEvent>) {
         match str_at(m, "subtype") {
             Some("init") => {
+                // Another id is the answer to a clear. The same one opens a turn claude began by
+                // itself just before it read the clear.
+                if let Some(clear) = &mut self.clear
+                    && let Some(sid) = str_at(m, "session_id")
+                    && self.session_id.as_deref() != Some(sid)
+                {
+                    clear.opened = Some(sid.to_owned());
+                    return;
+                }
                 if let Some(sid) = str_at(m, "session_id") {
                     self.session_id = Some(sid.to_owned());
                     out.push(DriverEvent::Native {
@@ -314,6 +345,9 @@ impl Mapper {
             })
             .or_else(|| str_at(m, "user_message_uuid").map(|u| vec![u.to_owned()]))
             .unwrap_or_default();
+        if self.on_clear_result(m, &answered, out) {
+            return;
+        }
         let (status, failure) = classify_result(m, self.last_rejection.as_ref());
         let mut usage = usage(m);
         if let Some(total) = usage.cost_usd {
@@ -373,6 +407,42 @@ impl Mapper {
                 failure,
                 usage: Some(usage),
             });
+        }
+    }
+
+    /// Whether this `result` answers the clear, and not a turn.
+    fn on_clear_result(
+        &mut self,
+        m: &Value,
+        answered: &[String],
+        out: &mut Vec<DriverEvent>,
+    ) -> bool {
+        let Some(clear) = &self.clear else {
+            return false;
+        };
+        let ours = clear.opened.is_some() || answered.contains(&clear.uuid) || !self.turn_open;
+        if !ours {
+            return false;
+        }
+        if let Some(total) = m.get("total_cost_usd").and_then(Value::as_f64) {
+            self.cost_so_far = total;
+        }
+        match self.clear.take().and_then(|c| c.opened) {
+            Some(native_id) => {
+                self.session_id = Some(native_id.clone());
+                out.push(DriverEvent::Cleared { native_id });
+                true
+            }
+            None => {
+                out.push(DriverEvent::NotCleared {
+                    message: str_at(m, "result")
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or("claude did not open a new conversation")
+                        .to_owned(),
+                });
+                // Its `init` named the same conversation and so opened a turn, which ends here.
+                !self.turn_open
+            }
         }
     }
 
