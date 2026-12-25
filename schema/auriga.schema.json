@@ -116,6 +116,11 @@
             "null"
           ]
         },
+        "session_updates": {
+          "description": "Exactly what `allow_for_session` without a `rule` adds, in the provider's own words (Claude:\npermission updates; a `setMode` one changes the permission mode). Absent when not known.",
+          "items": true,
+          "type": "array"
+        },
         "title": {
           "description": "One line for the dialog title, e.g. `Bash: git push` or `Write hello.txt`.",
           "type": "string"
@@ -413,6 +418,41 @@
           "type": "object"
         },
         {
+          "description": "The model, effort or Claude permission mode changed. Holds the current value of each.",
+          "properties": {
+            "claude_permission_mode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ClaudePermissionMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "session.settings",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        },
+        {
           "description": "Something the user should know that is not an item: a resume that started fresh,\na process stopped while idle, a daemon restart.",
           "properties": {
             "code": {
@@ -672,6 +712,41 @@
           "required": [
             "type",
             "native_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The model, effort or Claude permission mode changed. Holds the current value of each.",
+          "properties": {
+            "claude_permission_mode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ClaudePermissionMode"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "session.settings",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         },
@@ -1850,6 +1925,10 @@
           },
           "type": "array"
         },
+        "claude_bypass_available": {
+          "description": "Whether `session.configure` may switch to `bypassPermissions`. auriga sets it when a session\nleaves that mode. A client sets it for a conversation that could do so in Claude's own UI.",
+          "type": "boolean"
+        },
         "claude_permission_mode": {
           "anyOf": [
             {
@@ -2253,9 +2332,56 @@
       ],
       "type": "object"
     },
+    "RequestDetail": {
+      "properties": {
+        "answered_at": {
+          "description": "When it was answered or cancelled.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opened_at": {
+          "type": "string"
+        },
+        "request": {
+          "$ref": "#/$defs/Request"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        },
+        "turn": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "request",
+        "session",
+        "opened_at"
+      ],
+      "type": "object"
+    },
     "RequestId": {
       "description": "A pending approval or question (`req_…`). Answers to any id that is not the\ncurrently pending one are rejected with `stale_request`.",
       "type": "string"
+    },
+    "RequestRef": {
+      "properties": {
+        "request_id": {
+          "$ref": "#/$defs/RequestId"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "type": "object"
     },
     "RequestState": {
       "enum": [
@@ -2355,6 +2481,42 @@
           },
           "description": "Labels of the new session. Those of the cleared one are not copied.",
           "type": "object"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId"
+        }
+      },
+      "required": [
+        "session"
+      ],
+      "type": "object"
+    },
+    "SessionConfigureParams": {
+      "additionalProperties": false,
+      "description": "Exactly one setting per call, so that a refusal never leaves half a change behind.",
+      "properties": {
+        "claude_permission_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClaudePermissionMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Only for a session created with one."
+        },
+        "effort": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "session": {
           "$ref": "#/$defs/SessionId"
@@ -3183,6 +3345,12 @@
       "result": "SessionInfo"
     },
     {
+      "doc": "Change the model, effort or Claude permission mode, now and for every later start.",
+      "method": "session.configure",
+      "params": "SessionConfigureParams",
+      "result": "SessionInfo"
+    },
+    {
       "doc": "Open a new conversation in the CLI process of a continued session. Returns the session that has the process now; this one ends.",
       "method": "session.clear",
       "params": "SessionClearParams",
@@ -3217,6 +3385,12 @@
       "method": "request.respond",
       "params": "RespondParams",
       "result": "RespondResult"
+    },
+    {
+      "doc": "One request in any state: what was decided, by whom and when.",
+      "method": "request.get",
+      "params": "RequestRef",
+      "result": "RequestDetail"
     },
     {
       "doc": "Stream `event` notifications; replay from `after_cursor` first.",
@@ -3282,10 +3456,13 @@
     "ProbeParams",
     "ProvidersListResult",
     "Request",
+    "RequestDetail",
+    "RequestRef",
     "RespondParams",
     "RespondResult",
     "RpcError",
     "SessionClearParams",
+    "SessionConfigureParams",
     "SessionCreateParams",
     "SessionCreateResult",
     "SessionDetail",
