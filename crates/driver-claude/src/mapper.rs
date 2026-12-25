@@ -102,6 +102,7 @@ impl Mapper {
                         model: str_at(m, "model").map(str::to_owned),
                     });
                 }
+                on_mode(m, out);
                 // `init` opens every turn, including the ones claude begins by itself when a
                 // background task finishes.
                 if !self.turn_open {
@@ -109,6 +110,7 @@ impl Mapper {
                     out.push(DriverEvent::TurnBegan);
                 }
             }
+            Some("status") => on_mode(m, out),
             Some("background_tasks_changed") => {
                 if let Some(tasks) = m.get("tasks").and_then(Value::as_array) {
                     out.push(DriverEvent::BackgroundTasks(tasks.len() as u32));
@@ -386,7 +388,7 @@ impl Mapper {
         if str_at(req, "subtype") != Some("can_use_tool") {
             return None;
         }
-        let ask = ask_from_permission(req);
+        let mut ask = ask_from_permission(req);
         let pending = PendingPermission {
             tool_name: str_at(req, "tool_name").unwrap_or_default().to_owned(),
             input: req.get("input").cloned().unwrap_or(json!({})),
@@ -397,6 +399,9 @@ impl Mapper {
                 .unwrap_or_default(),
             tool_use_id: str_at(req, "tool_use_id").map(str::to_owned),
         };
+        if let Ask::Approval(a) = &mut ask {
+            a.session_updates = session_permissions(&pending, None);
+        }
         out.push(DriverEvent::Request {
             key: key.clone(),
             ask,
@@ -718,6 +723,7 @@ pub fn ask_from_permission(req: &Value) -> Ask {
         item_id,
         blocked_path: str_at(req, "blocked_path").map(str::to_owned),
         reason: str_at(req, "decision_reason").map(str::to_owned),
+        session_updates: Vec::new(),
     })
 }
 
@@ -758,6 +764,14 @@ pub fn permission_response(p: &PendingPermission, d: &Decision) -> Value {
         r.insert("toolUseID".into(), json!(id));
     }
     Value::Object(r)
+}
+
+/// `permissionMode` of `system/init` and `system/status`. A mode auriga does not know is skipped.
+fn on_mode(m: &Value, out: &mut Vec<DriverEvent>) {
+    let mode = m.get("permissionMode").cloned();
+    if let Some(mode) = mode.and_then(|v| serde_json::from_value(v).ok()) {
+        out.push(DriverEvent::PermissionMode(mode));
+    }
 }
 
 /// Permission updates for "allow for session", always scoped to the session (never written

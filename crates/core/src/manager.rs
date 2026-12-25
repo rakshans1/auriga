@@ -10,7 +10,7 @@ mod continued;
 mod imports;
 mod strict;
 use crate::clock;
-use crate::driver::{Driver, DriverEvent, Live, ProbeSpec, SessionSpec};
+use crate::driver::{Driver, DriverEvent, Live, ProbeSpec, SessionSpec, Setting};
 use crate::env::{self, EnvOptions};
 use crate::error::{CoreError, Result};
 use crate::policy;
@@ -139,6 +139,7 @@ impl Sess {
 }
 
 const MAX_EVENTS_READ: u32 = 5000;
+const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl SessionManager {
     /// Open the store, recover sessions orphaned by a previous daemon, start the idle reaper.
@@ -397,6 +398,22 @@ impl SessionManager {
         Ok(SessionDetail { session, pending })
     }
 
+    pub fn get_request(&self, id: &RequestId) -> Result<RequestDetail> {
+        let store = self.inner.store();
+        let (Some(stored), Some((opened_at, answered_at))) =
+            (store.get_request(id)?, store.request_times(id)?)
+        else {
+            return Err(CoreError::NotFound(format!("request {id}")));
+        };
+        Ok(RequestDetail {
+            request: stored.request,
+            session: stored.session,
+            turn: stored.turn,
+            opened_at,
+            answered_at,
+        })
+    }
+
     pub fn resume_session(&self, id: &SessionId) -> Result<SessionInfo> {
         let info = self.inner.info(id)?;
         if info.state == SessionState::Ended {
@@ -429,6 +446,59 @@ impl SessionManager {
         self.inner.stop_process(&sess, None).await;
         self.inner.set_state(id, SessionState::Ended, None);
         self.inner.info(id)
+    }
+
+    /// Change one setting of a session, at once in a running process and stored for every later one.
+    pub async fn configure_session(&self, p: SessionConfigureParams) -> Result<SessionInfo> {
+        let inner = &self.inner;
+        let setting = match (p.model, p.effort, p.claude_permission_mode) {
+            (Some(m), None, None) => Setting::Model(m),
+            (None, Some(e), None) => Setting::Effort(e),
+            (None, None, Some(m)) => Setting::PermissionMode(m),
+            _ => {
+                return Err(CoreError::InvalidParams(
+                    "give exactly one of model, effort and claude_permission_mode".into(),
+                ));
+            }
+        };
+        let info = inner.info(&p.session)?;
+        inner
+            .driver(&info.provider)?
+            .check_setting(&setting)
+            .map_err(CoreError::InvalidParams)?;
+        let sess = inner.sess(&p.session)?;
+        let _gate = sess.lifecycle.lock().await;
+        let mut live = sess.live.lock().await;
+        let info = inner.info(&p.session)?;
+        if info.state == SessionState::Ended {
+            return Err(CoreError::InvalidState("the session is ended".into()));
+        }
+        if let Setting::PermissionMode(mode) = setting {
+            let Some(current) = info.policy.claude_permission_mode else {
+                return Err(CoreError::InvalidState(
+                    "auriga's own policy decides in this session, not a mode of Claude's".into(),
+                ));
+            };
+            let bypass = ClaudePermissionMode::BypassPermissions;
+            if mode == bypass && current != bypass && !info.policy.claude_bypass_available {
+                return Err(CoreError::InvalidState(
+                    "this session was not started with bypassPermissions available".into(),
+                ));
+            }
+        }
+        if let Some(l) = live.as_mut() {
+            tokio::time::timeout(CONFIGURE_TIMEOUT, l.configure(&setting))
+                .await
+                .map_err(|_| {
+                    Failure::new(
+                        FailureClass::Timeout,
+                        "the CLI did not confirm the change in time",
+                    )
+                })??;
+        }
+        drop(live);
+        inner.record_setting(&p.session, setting)?;
+        inner.info(&p.session)
     }
 
     pub async fn start_turn(&self, id: &SessionId, input: Input) -> Result<TurnStartResult> {
@@ -599,13 +669,14 @@ impl SessionManager {
 
     /// Optional features a client may rely on, from the drivers of this runtime.
     pub fn capabilities(&self) -> Vec<String> {
-        let mut out = Vec::new();
+        let mut out = vec!["request.get.v1".into()];
         for (provider, driver) in &self.inner.drivers {
             if driver.continues_sessions() {
                 out.push(format!("{provider}.continue.v1"));
             }
             if provider.as_str() == "claude" {
                 out.push("claude.permission_mode.v1".into());
+                out.push("claude.live_settings.v1".into());
             }
             if driver.supports_strict_resume() {
                 for feature in [
@@ -985,6 +1056,48 @@ impl Inner {
 
     // ---- processes ----
 
+    /// Store a setting the CLI is in now, and tell the clients when it is news.
+    fn record_setting(&self, id: &SessionId, setting: Setting) -> Result<()> {
+        let info = {
+            let store = self.store();
+            let Some(old) = store.get_session(id)? else {
+                return Err(CoreError::NotFound(format!("unknown session {id}")));
+            };
+            let mut new = old.clone();
+            match setting {
+                Setting::Model(m) => new.model = Some(m),
+                Setting::Effort(e) => new.effort = Some(e),
+                Setting::PermissionMode(m) => {
+                    // Under auriga's own policy the mode only carries that policy out.
+                    let Some(current) = old.policy.claude_permission_mode else {
+                        return Ok(());
+                    };
+                    new.policy.claude_bypass_available |=
+                        current == ClaudePermissionMode::BypassPermissions;
+                    new.policy.claude_permission_mode = Some(m);
+                    if m == current {
+                        return Ok(());
+                    }
+                }
+            }
+            if new == old {
+                return Ok(());
+            }
+            store.set_settings(&new, &clock::now())?;
+            new
+        };
+        self.emit(
+            id,
+            None,
+            EventBody::SessionSettings {
+                model: info.model,
+                effort: info.effort,
+                claude_permission_mode: info.policy.claude_permission_mode,
+            },
+        );
+        Ok(())
+    }
+
     fn spec(&self, info: &SessionInfo) -> Result<SessionSpec> {
         let account = self.account(&info.provider, Some(&info.account))?;
         let consumer = info
@@ -1269,6 +1382,11 @@ impl Inner {
             }
             DriverEvent::TurnBegan => self.adopt_turn(sess),
             DriverEvent::BackgroundTasks(n) => sess.rt().background = n,
+            DriverEvent::PermissionMode(mode) => {
+                if let Err(e) = self.record_setting(id, Setting::PermissionMode(mode)) {
+                    eprintln!("auriga: failed to store the permission mode of {id}: {e}");
+                }
+            }
             DriverEvent::ItemStarted(item) => {
                 self.emit(id, t, EventBody::ItemStarted { item });
             }

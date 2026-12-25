@@ -9,7 +9,7 @@ use crate::event::Event;
 use crate::failure::{Failure, FailureClass};
 use crate::ids::{AccountId, ProviderId, RequestId, SessionId, SubscriptionId, TurnId};
 use crate::item::{RateLimit, Request};
-use crate::session::{Input, Policy, SessionInfo, SessionState};
+use crate::session::{ClaudePermissionMode, Input, Policy, SessionInfo, SessionState};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -239,6 +239,12 @@ pub const METHODS: &[(&str, &str, &str, &str)] = &[
         "Interrupt, stop the process, mark ended.",
     ),
     (
+        "session.configure",
+        "SessionConfigureParams",
+        "SessionInfo",
+        "Change the model, effort or Claude permission mode, now and for every later start.",
+    ),
+    (
         "session.fork",
         "SessionRef",
         "SessionInfo",
@@ -267,6 +273,12 @@ pub const METHODS: &[(&str, &str, &str, &str)] = &[
         "RespondParams",
         "RespondResult",
         "Answer a pending request. Stale ids are rejected.",
+    ),
+    (
+        "request.get",
+        "RequestRef",
+        "RequestDetail",
+        "One request in any state: what was decided, by whom and when.",
     ),
     (
         "events.subscribe",
@@ -483,6 +495,20 @@ pub struct SessionRef {
     pub session: SessionId,
 }
 
+/// Exactly one setting per call, so that a refusal never leaves half a change behind.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionConfigureParams {
+    pub session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Only for a session created with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_permission_mode: Option<ClaudePermissionMode>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SessionListParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,6 +581,23 @@ pub struct RespondParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RespondResult {
     pub request: Request,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RequestRef {
+    pub request_id: RequestId,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RequestDetail {
+    pub request: Request,
+    pub session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<TurnId>,
+    pub opened_at: String,
+    /// When it was answered or cancelled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, JsonSchema)]

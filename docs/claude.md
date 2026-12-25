@@ -12,6 +12,7 @@ claude -p [--add-dir D…] [--disallowedTools WebFetch WebSearch]
   --input-format stream-json --output-format stream-json --verbose --include-partial-messages
   --permission-prompt-tool stdio --permission-mode <default|acceptEdits|auto, or the policy's claude_permission_mode>
   [--settings '{"permissions":{"ask":["Bash(git push:*)",…]}}'] [--model M] [--effort E] [--resume ID]
+  [--allow-dangerously-skip-permissions]   # only for a session that has left bypassPermissions
 ```
 
 One process per session, stdin kept open, cwd = the session's cwd. Environment: login-shell `PATH`,
@@ -25,8 +26,15 @@ accounts. Closing stdin makes claude exit after the current turn.
 {"type":"user","session_id":"","message":{"role":"user","content":[{"type":"text","text":"…"}]},"parent_tool_use_id":null,"uuid":"<v4>"}
 {"type":"control_request","request_id":"auriga_2","request":{"subtype":"interrupt"}}
 {"type":"control_request","request_id":"auriga_3","request":{"subtype":"set_permission_mode","mode":"acceptEdits"}}
+{"type":"control_request","request_id":"auriga_4","request":{"subtype":"set_model","model":"claude-haiku-5-5"}}
+{"type":"control_request","request_id":"auriga_5","request":{"subtype":"apply_flag_settings","settings":{"effortLevel":"high"}}}
 {"type":"control_response","response":{"subtype":"success","request_id":"<claude's id>","response":<PermissionResult>}}
 ```
+
+The last three take effect during a turn too, from its next request on (checked with 2.1.358). They last as long as the
+process: auriga passes the current values again at every start. An unknown model answers `not_found` and the old one stays.
+`bypassPermissions` answers `bypass_not_launched` unless the process was started in that mode or with
+`--allow-dangerously-skip-permissions`.
 
 `PermissionResult` (the answer to `can_use_tool`):
 
@@ -52,7 +60,8 @@ accounts. Closing stdin makes claude exit after the current turn.
 | `user` `{message:{content:[{type:"tool_result", tool_use_id, content, is_error}]}, tool_use_result}` | completes the tool item. `tool_use_result` holds `stdout`/`stderr` (Bash), `type: create\|update` + `structuredPatch` (Write/Edit). |
 | `rate_limit_event` `{rate_limit_info:{status, resetsAt, rateLimitType, unifiedWindows:{seven_day:{utilization, resetsAt, status}}}}` | `rate_limit` item (`utilization` 0–1 → `used_percent`) |
 | `result` `{subtype, is_error, terminal_reason, errors?, result?, usage, total_cost_usd, user_message_uuid(s)?}` | `usage` item + `turn.terminal` |
-| `system/status`, `system/thinking_tokens`, `system/hook_*`, `keep_alive` | ignored |
+| `system/init`, `system/status` with `permissionMode` | the policy's `claude_permission_mode` follows it (`session.settings`) |
+| other `system/status`, `system/thinking_tokens`, `system/hook_*`, `keep_alive` | ignored |
 
 `result` → turn status: `terminal_reason` `aborted_tools` (deny with `interrupt:true`) or
 `aborted_streaming` (interrupt control request) → `interrupted`; `success` without `is_error` →

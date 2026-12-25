@@ -206,6 +206,7 @@ impl Server {
             }
             "session.get" => ok(m.get_session(&params::<SessionRef>(p)?.session)?),
             "session.close" => ok(m.close_session(&params::<SessionRef>(p)?.session).await?),
+            "session.configure" => ok(m.configure_session(params(p)?).await?),
             "session.fork" => Err(RpcError::not_implemented(
                 "session.fork is planned (continue a session on another provider with a summary)",
             )),
@@ -236,6 +237,7 @@ impl Server {
                 let p: RespondParams = params(p)?;
                 ok(m.respond(&p.request_id, p.decision, p.by).await?)
             }
+            "request.get" => ok(m.get_request(&params::<RequestRef>(p)?.request_id)?),
             "events.read" => ok(m.read_events(&params(p)?)?),
             "usage.get" => {
                 let p: UsageParams = params(p)?;

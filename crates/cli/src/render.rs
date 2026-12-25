@@ -97,6 +97,20 @@ impl Renderer {
                 let s = self.paint(DIM, &s);
                 self.line(s);
             }
+            EventBody::SessionSettings {
+                model,
+                effort,
+                claude_permission_mode,
+            } => {
+                let set = [
+                    model.as_deref(),
+                    effort.as_deref(),
+                    claude_permission_mode.map(|m| m.as_str()),
+                ];
+                let set: Vec<_> = set.into_iter().flatten().collect();
+                let s = self.paint(DIM, &format!("  settings {}", set.join(" · ")));
+                self.line(s);
+            }
             EventBody::SessionNotice {
                 level,
                 code,

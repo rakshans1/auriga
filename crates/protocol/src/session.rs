@@ -151,6 +151,10 @@ pub struct Policy {
     /// rules and its hooks decide what is asked, and whatever it asks waits for a person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_permission_mode: Option<ClaudePermissionMode>,
+    /// Set by auriga when a session leaves `bypassPermissions`, so that it may go back to it, as in
+    /// Claude's own terminal. A session that never had that mode cannot get it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub claude_bypass_available: bool,
     /// Keep provider API-key variables in the CLI's environment. Default false: they are
     /// removed so the CLI uses the user's subscription sign-in.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -165,6 +169,7 @@ impl Default for Policy {
             network: true,
             always_ask: Vec::new(),
             claude_permission_mode: None,
+            claude_bypass_available: false,
             allow_api_keys: false,
         }
     }

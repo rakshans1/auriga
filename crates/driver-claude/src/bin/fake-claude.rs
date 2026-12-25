@@ -25,6 +25,8 @@ struct Fake {
     log: Option<std::fs::File>,
     /// When the background task finishes.
     due: Option<Instant>,
+    mode: String,
+    bypass: bool,
 }
 
 fn out(v: Value) {
@@ -74,17 +76,41 @@ impl Fake {
                 return true;
             }
             Some("set_permission_mode") => {
-                self.control_ok(&id, json!({"mode": m["request"]["mode"]}))
+                let mode = m["request"]["mode"].as_str().unwrap_or_default().to_owned();
+                if mode == "bypassPermissions" && !self.bypass {
+                    self.control_err(&id, "bypass_not_launched");
+                } else {
+                    self.mode = mode;
+                    self.control_ok(&id, json!({"mode": self.mode}));
+                    self.status();
+                }
             }
-            _ => out(json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":"unsupported"}})),
+            Some("set_model") if m["request"]["model"] == "no-such-model" => {
+                self.control_err(&id, "not_found")
+            }
+            Some("set_model") => self.control_ok(&id, json!({"model": m["request"]["model"]})),
+            Some("apply_flag_settings") => self.control_ok(&id, json!({})),
+            _ => self.control_err(&id, "unsupported"),
         }
         false
+    }
+
+    fn control_err(&self, id: &str, error: &str) {
+        out(
+            json!({"type":"control_response","response":{"subtype":"error","request_id":id,"error":error}}),
+        );
+    }
+
+    fn status(&self) {
+        out(
+            json!({"type":"system","subtype":"status","status":null,"permissionMode":self.mode,"session_id":self.session}),
+        );
     }
 
     fn init(&mut self) {
         let u = self.uuid();
         out(
-            json!({"type":"system","subtype":"init","cwd":".","session_id":self.session,"model":"fake-model","permissionMode":"default","apiKeySource":"none","claude_code_version":"0.0.0-fake","uuid":u}),
+            json!({"type":"system","subtype":"init","cwd":".","session_id":self.session,"model":"fake-model","permissionMode":self.mode,"apiKeySource":"none","claude_code_version":"0.0.0-fake","uuid":u}),
         );
     }
 
@@ -177,6 +203,12 @@ impl Fake {
                 self.result(uuid, false, "aborted_tools", "interrupted");
                 return;
             };
+            for update in resp["updatedPermissions"].as_array().into_iter().flatten() {
+                if update["type"] == "setMode" {
+                    self.mode = update["mode"].as_str().unwrap_or_default().to_owned();
+                    self.status();
+                }
+            }
             if resp["behavior"] == "allow" {
                 std::fs::write(&path, "hi").unwrap();
                 out(
@@ -309,6 +341,15 @@ fn main() {
         n: 0,
         log,
         due: None,
+        mode: args
+            .iter()
+            .position(|a| a == "--permission-mode")
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+            .unwrap_or_else(|| "default".into()),
+        bypass: args
+            .iter()
+            .any(|a| a == "bypassPermissions" || a == "--allow-dangerously-skip-permissions"),
     };
     if let Ok(argv) = std::env::var("FAKE_CLAUDE_ARGV_LOG") {
         let _ = std::fs::write(argv, args.join("\n"));

@@ -62,6 +62,14 @@ pub struct StrictOpened {
     pub path: String,
 }
 
+/// One setting of a session that can change while its process runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Setting {
+    Model(String),
+    Effort(String),
+    PermissionMode(ClaudePermissionMode),
+}
+
 /// Normalised output of a driver. Turn ids, request ids and cursors are the manager's job.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DriverEvent {
@@ -91,6 +99,9 @@ pub enum DriverEvent {
     TurnBegan,
     /// How many background tasks the CLI is running now.
     BackgroundTasks(u32),
+    /// The permission mode Claude is in now: it reports one with every turn and every change, also
+    /// one that followed from an answer (an approved plan, a rule for the session).
+    PermissionMode(ClaudePermissionMode),
     /// The running turn ended.
     TurnEnded {
         status: TurnStatus,
@@ -131,6 +142,14 @@ pub trait Driver: Send + Sync {
     /// Whether `open` can continue a native session that something else created.
     fn continues_sessions(&self) -> bool {
         false
+    }
+
+    /// Whether [`Live::configure`] can take this setting. Checked before anything changes.
+    fn check_setting(&self, _setting: &Setting) -> Result<(), String> {
+        Err(format!(
+            "{} sessions keep the settings they were created with",
+            self.provider()
+        ))
     }
 
     fn supports_strict_resume(&self) -> bool {
@@ -184,6 +203,14 @@ pub trait Live: Send {
 
     /// Answer the request the driver raised as `key`.
     async fn respond(&mut self, key: &str, decision: &Decision) -> Result<(), Failure>;
+
+    /// Change a setting of the running process, also during a turn. Returns once the CLI confirmed it.
+    async fn configure(&mut self, _setting: &Setting) -> Result<(), Failure> {
+        Err(Failure::new(
+            FailureClass::ProviderError,
+            "settings cannot change while the session runs",
+        ))
+    }
 
     /// Stop the process. The event channel closes after [`DriverEvent::Exited`].
     async fn close(self: Box<Self>) -> Result<(), Failure>;

@@ -557,6 +557,7 @@ impl Mapper {
                         item_id,
                         blocked_path: None,
                         reason,
+                        session_updates: Vec::new(),
                     }),
                     Pending::Command { session_ok },
                 ))
@@ -601,6 +602,7 @@ impl Mapper {
                         item_id,
                         blocked_path: grant_root,
                         reason,
+                        session_updates: Vec::new(),
                     }),
                     Pending::File,
                 ))
@@ -626,6 +628,7 @@ impl Mapper {
                         item_id,
                         blocked_path: None,
                         reason,
+                        session_updates: Vec::new(),
                     }),
                     Pending::Permissions { requested },
                 ))
@@ -690,6 +693,7 @@ impl Mapper {
                         item_id: None,
                         blocked_path: None,
                         reason: None,
+                        session_updates: Vec::new(),
                     }),
                     Pending::Elicitation {
                         mode: str_at(p, "mode").unwrap_or("form").to_owned(),

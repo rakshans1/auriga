@@ -849,6 +849,7 @@ fn approval(t: &Tool, item_id: Option<ItemId>) -> Approval {
         item_id,
         blocked_path: None,
         reason: None,
+        session_updates: Vec::new(),
     }
 }
 

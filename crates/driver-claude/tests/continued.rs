@@ -307,3 +307,194 @@ async fn refuses_ids_that_could_read_as_flags() {
         ));
     }
 }
+
+fn change(id: &SessionId, field: &str, value: &str) -> SessionConfigureParams {
+    let mut p = serde_json::json!({ "session": id });
+    p[field] = value.into();
+    serde_json::from_value(p).unwrap()
+}
+
+/// What a change leaves behind: the values in the store and the arguments of the next start.
+#[tokio::test]
+async fn settings_change_in_a_turn_and_survive_a_restart() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000011";
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = params(dir.path(), NATIVE);
+    p.policy.claude_permission_mode = Some(ClaudePermissionMode::Plan);
+    let m = manager(dir.path(), &[], LONG).await;
+    assert!(
+        m.capabilities()
+            .iter()
+            .any(|c| c == "claude.live_settings.v1")
+    );
+    let s = m.create_session(p).await.unwrap().session;
+    let mut rx = events(&m, &s.id);
+    m.start_turn(&s.id, Input::text("slow")).await.unwrap();
+    until(&mut rx, |b| matches!(b, EventBody::ItemDelta { .. })).await;
+    m.configure_session(change(&s.id, "model", "claude-haiku-5-5"))
+        .await
+        .unwrap();
+    m.configure_session(change(&s.id, "effort", "high"))
+        .await
+        .unwrap();
+    let info = m
+        .configure_session(change(&s.id, "claude_permission_mode", "acceptEdits"))
+        .await
+        .unwrap();
+    // The turn went on.
+    assert!(info.state == SessionState::Working && info.live);
+    assert_eq!(info.model.as_deref(), Some("claude-haiku-5-5"));
+    until(&mut rx, |b| {
+        matches!(b, EventBody::SessionSettings { model: Some(m), effort: Some(e), claude_permission_mode: Some(ClaudePermissionMode::AcceptEdits) }
+            if m == "claude-haiku-5-5" && e == "high")
+    })
+    .await;
+    m.interrupt(&s.id).await.unwrap();
+    until(&mut rx, terminal).await;
+
+    // What claude refuses, or could never take, changes nothing.
+    for (field, value) in [
+        ("model", "no-such-model"),
+        ("model", "--resume"),
+        ("effort", "huge"),
+        ("claude_permission_mode", "bypassPermissions"),
+    ] {
+        assert!(
+            m.configure_session(change(&s.id, field, value))
+                .await
+                .is_err(),
+            "{value}"
+        );
+    }
+    let mut two = change(&s.id, "model", "a");
+    two.effort = Some("low".into());
+    assert!(m.configure_session(two).await.is_err());
+    m.shutdown().await;
+    drop(m);
+
+    // Stored without a process, too.
+    let m = manager(dir.path(), &[], LONG).await;
+    m.configure_session(change(&s.id, "effort", "max"))
+        .await
+        .unwrap();
+    let refused = change(&s.id, "claude_permission_mode", "bypassPermissions");
+    assert!(m.configure_session(refused).await.is_err());
+    let cursor = m.cursor();
+    let filter = EventFilter {
+        sessions: vec![s.id.clone()],
+        types: vec![],
+    };
+    let mut rx = m.subscribe(filter, Some(cursor)).unwrap().1;
+    m.start_turn(&s.id, Input::text("two")).await.unwrap();
+    until(&mut rx, terminal).await;
+    let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+    for want in [
+        "--permission-mode\nacceptEdits\n",
+        "--model\nclaude-haiku-5-5\n",
+        "--effort\nmax\n",
+    ] {
+        assert!(argv.contains(want), "{argv}");
+    }
+    assert!(!argv.contains("dangerously"), "{argv}");
+    m.close_session(&s.id).await.unwrap();
+    assert!(
+        m.configure_session(change(&s.id, "effort", "low"))
+            .await
+            .is_err()
+    );
+}
+
+/// Only a session that had `bypassPermissions` can go back to it, also after a restart.
+#[tokio::test]
+async fn bypass_can_be_left_and_taken_again_only_where_it_was() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000012";
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = params(dir.path(), NATIVE);
+    p.policy.claude_permission_mode = Some(ClaudePermissionMode::BypassPermissions);
+    let m = manager(dir.path(), &[], LONG).await;
+    let s = m.create_session(p).await.unwrap().session;
+    let to = |mode: &str| change(&s.id, "claude_permission_mode", mode);
+    m.configure_session(to("default")).await.unwrap();
+    m.shutdown().await;
+    drop(m);
+    let m = manager(dir.path(), &[], LONG).await;
+    let mut rx = events(&m, &s.id);
+    m.start_turn(&s.id, Input::text("one")).await.unwrap();
+    until(&mut rx, terminal).await;
+    let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+    assert!(
+        argv.contains("--permission-mode\ndefault\n--allow-dangerously-skip-permissions"),
+        "{argv}"
+    );
+    let info = m.configure_session(to("bypassPermissions")).await.unwrap();
+    assert_eq!(
+        info.policy.claude_permission_mode,
+        Some(ClaudePermissionMode::BypassPermissions)
+    );
+}
+
+/// "Allow for this session" can carry a mode of Claude's own choice. The stored mode follows it.
+#[tokio::test]
+async fn a_mode_that_an_answer_changed_is_the_stored_one() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000013";
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = params(dir.path(), NATIVE);
+    p.policy.claude_permission_mode = Some(ClaudePermissionMode::Default);
+    let m = manager(dir.path(), &[], LONG).await;
+    let s = m.create_session(p).await.unwrap().session;
+    let mut rx = events(&m, &s.id);
+    m.start_turn(&s.id, Input::text("approve")).await.unwrap();
+    until(&mut rx, |b| {
+        matches!(
+            b,
+            EventBody::SessionState {
+                state: SessionState::NeedsYou,
+                ..
+            }
+        )
+    })
+    .await;
+    let asked = m.get_session(&s.id).unwrap().pending[0].clone();
+    let Ask::Approval(approval) = &asked.ask else {
+        panic!("not an approval")
+    };
+    // What "for the session" would do is said before anybody answers.
+    assert_eq!(approval.session_updates[0]["type"], "setMode");
+    assert_eq!(approval.session_updates[0]["destination"], "session");
+    let request = asked.request_id;
+    let open = m.get_request(&request).unwrap();
+    assert_eq!(open.request.state, RequestState::Pending);
+    assert_eq!((open.session, open.answered_at), (s.id.clone(), None));
+    m.respond(
+        &request,
+        Decision::AllowForSession { rule: None },
+        Some("phone".into()),
+    )
+    .await
+    .unwrap();
+    until(&mut rx, terminal).await;
+    let done = m.get_request(&request).unwrap();
+    assert_eq!(done.request.state, RequestState::Answered);
+    assert_eq!(
+        done.request.decision,
+        Some(Decision::AllowForSession { rule: None })
+    );
+    assert_eq!(done.request.answered_by.as_deref(), Some("phone"));
+    assert!(done.answered_at.is_some());
+    assert!(m.get_request(&"req_none".into()).is_err());
+    assert!(m.capabilities().iter().any(|c| c == "request.get.v1"));
+    let policy = m.get_session(&s.id).unwrap().session.policy;
+    assert_eq!(
+        policy.claude_permission_mode,
+        Some(ClaudePermissionMode::AcceptEdits)
+    );
+    // Auriga's own policy is not Claude's to change.
+    let mut p = params(dir.path(), "11111111-2222-4333-8444-000000000014");
+    p.policy.mode = PolicyMode::AutoEdits;
+    let own = m.create_session(p).await.unwrap().session;
+    assert!(
+        m.configure_session(change(&own.id, "claude_permission_mode", "default"))
+            .await
+            .is_err()
+    );
+}

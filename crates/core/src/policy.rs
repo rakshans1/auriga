@@ -147,6 +147,7 @@ mod tests {
             item_id: None,
             blocked_path: None,
             reason: None,
+            session_updates: Vec::new(),
         })
     }
 

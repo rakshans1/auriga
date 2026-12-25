@@ -28,6 +28,7 @@ fn approval_request_item_is_flat() {
                 item_id: Some("toolu_1".into()),
                 blocked_path: None,
                 reason: None,
+                session_updates: Vec::new(),
             }),
             decision: None,
             answered_by: None,

@@ -356,6 +356,21 @@ impl Store {
         }
     }
 
+    /// Model, effort and policy as the next start of the CLI gets them.
+    pub fn set_settings(&self, s: &SessionInfo, at: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sessions SET model = ?2, effort = ?3, policy = ?4, updated_at = ?5 WHERE id = ?1",
+            params![
+                s.id.as_str(),
+                s.model,
+                s.effort,
+                serde_json::to_string(&s.policy)?,
+                at
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn set_native(&self, id: &SessionId, native_id: &str, model: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE sessions SET native_id = ?2, model = COALESCE(?3, model) WHERE id = ?1",
@@ -677,6 +692,18 @@ impl Store {
             )
             .optional()?
             .transpose()
+    }
+
+    /// When a request was opened, and answered or cancelled.
+    pub fn request_times(&self, id: &RequestId) -> Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT opened_at, answered_at FROM requests WHERE id = ?1",
+                params![id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// Record the final state of a request (answered or cancelled).
@@ -1546,6 +1573,7 @@ mod tests {
                 item_id: None,
                 blocked_path: None,
                 reason: None,
+                session_updates: Vec::new(),
             }),
             decision: None,
             answered_by: None,

@@ -56,6 +56,8 @@ pub fn protocol_schema() -> Value {
         InterruptResult,
         RespondParams,
         RespondResult,
+        RequestRef,
+        RequestDetail,
         SubscribeParams,
         SubscribeResult,
         UnsubscribeParams,

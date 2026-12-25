@@ -4,7 +4,7 @@
 //! `claude -p --input-format stream-json --output-format stream-json --verbose
 //! --include-partial-messages --permission-prompt-tool stdio …` with stdin kept open.
 //! User turns are written as `{"type":"user",…}` lines; the SDK control protocol rides the
-//! same pipes: `initialize`, `interrupt` and `set_permission_mode` go out as `control_request`s,
+//! same pipes: `initialize`, `interrupt`, `set_model`, `apply_flag_settings` and `set_permission_mode` go out as `control_request`s,
 //! and the CLI asks for tool permission with a `can_use_tool` `control_request` that auriga
 //! answers with a `control_response`. Shapes verified against claude 2.1.322; recordings in
 //! `fixtures/claude/<version>/`.
@@ -14,7 +14,7 @@ mod process;
 
 use async_trait::async_trait;
 use auriga_core::env::which;
-use auriga_core::{Driver, DriverEvent, Live, Opened, ProbeSpec, SessionSpec};
+use auriga_core::{Driver, DriverEvent, Live, Opened, ProbeSpec, SessionSpec, Setting};
 use auriga_protocol::rpc::{Probe, ProviderInfo};
 use auriga_protocol::*;
 use mapper::{Mapper, PendingPermission, classify_result, permission_response};
@@ -27,6 +27,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 pub const PROVIDER: &str = "claude";
+/// What `--effort` and the `effortLevel` setting take.
+const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 const INIT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// The claude driver. `bin` overrides the `claude` found on the login PATH.
@@ -105,6 +107,12 @@ pub fn session_args(spec: &SessionSpec) -> Vec<String> {
             .map_or(permission_mode(spec.policy.mode), |m| m.as_str())
             .into(),
     ]);
+    // Only makes the mode available; the session runs in the one above.
+    if spec.policy.claude_bypass_available
+        && spec.policy.claude_permission_mode != Some(ClaudePermissionMode::BypassPermissions)
+    {
+        a.push("--allow-dangerously-skip-permissions".into());
+    }
     if !spec.policy.always_ask.is_empty() {
         let ask: Vec<String> = spec
             .policy
@@ -274,6 +282,23 @@ impl Driver for ClaudeDriver {
 
     fn continues_sessions(&self) -> bool {
         true
+    }
+
+    fn check_setting(&self, setting: &Setting) -> Result<(), String> {
+        match setting {
+            // It becomes an argument of the next start.
+            Setting::Model(m)
+                if m.is_empty()
+                    || m.starts_with('-')
+                    || m.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+            {
+                Err("invalid model".into())
+            }
+            Setting::Effort(e) if !EFFORTS.contains(&e.as_str()) => {
+                Err(format!("effort is one of {}", EFFORTS.join(", ")))
+            }
+            _ => Ok(()),
+        }
     }
 
     async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure> {
@@ -461,6 +486,19 @@ impl Live for ClaudeLive {
             "type": "control_response",
             "response": { "subtype": "success", "request_id": key, "response": response },
         }))
+    }
+
+    async fn configure(&mut self, setting: &Setting) -> Result<(), Failure> {
+        let request = match setting {
+            Setting::Model(m) => json!({ "subtype": "set_model", "model": m }),
+            Setting::Effort(e) => {
+                json!({ "subtype": "apply_flag_settings", "settings": { "effortLevel": e } })
+            }
+            Setting::PermissionMode(m) => {
+                json!({ "subtype": "set_permission_mode", "mode": m.as_str() })
+            }
+        };
+        self.proc.control(request).await.map(|_| ())
     }
 
     async fn close(mut self: Box<Self>) -> Result<(), Failure> {

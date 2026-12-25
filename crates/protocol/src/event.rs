@@ -1,7 +1,7 @@
 use crate::failure::Failure;
 use crate::ids::{ItemId, SessionId, TurnId};
 use crate::item::{Item, Usage};
-use crate::session::{Input, Limited, SessionInfo, SessionState};
+use crate::session::{ClaudePermissionMode, Input, Limited, SessionInfo, SessionState};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,16 @@ pub enum EventBody {
         native_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+    },
+    /// The model, effort or Claude permission mode changed. Holds the current value of each.
+    #[serde(rename = "session.settings")]
+    SessionSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claude_permission_mode: Option<ClaudePermissionMode>,
     },
     /// Something the user should know that is not an item: a resume that started fresh,
     /// a process stopped while idle, a daemon restart.
@@ -88,6 +98,7 @@ impl EventBody {
             Self::SessionCreated { .. } => "session.created",
             Self::SessionState { .. } => "session.state",
             Self::SessionNative { .. } => "session.native",
+            Self::SessionSettings { .. } => "session.settings",
             Self::SessionNotice { .. } => "session.notice",
             Self::TurnStarted { .. } => "turn.started",
             Self::ItemStarted { .. } => "item.started",

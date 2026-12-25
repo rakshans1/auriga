@@ -35,11 +35,13 @@ the Rust types disagree, the types win and this page is a bug.
 | `session.list` | `{provider?, states?, labels?, limit?}` | `{sessions: SessionInfo[]}` | Newest first. Every given label must match. |
 | `session.get` | `{session}` | `{session: SessionInfo, pending: Request[]}` | One session and its pending requests. |
 | `session.close` | `{session}` | `SessionInfo` | Interrupts, stops the process, state `ended`. A continued session refuses while anything runs, and answers only once the process is gone. |
+| `session.configure` | `{session, model \| effort \| claude_permission_mode}` | `SessionInfo` | Changes one setting, now and for later starts. See [Policy](#policy). |
 | `session.fork` | `{session}` | – | Not implemented yet (`not_implemented`). |
 | `turn.start` | `{session, input: {text, images?}}` | `{turn, queued}` | Starts a turn, or queues it behind the running one (`queued: true`). One turn at a time per session. |
 | `turn.steer` | `{session, input}` | `{turn, queued}` | Sends input into the running turn (Claude: another user message the CLI folds in; Codex: `turn/steer`). Starts a turn when idle. |
 | `turn.interrupt` | `{session}` | `{interrupted}` | Stops the running turn: pending requests are withdrawn, queued turns dropped, the CLI asked to stop; killed after 10 s if it does not. `false` when nothing ran. |
 | `request.respond` | `{request_id, decision, by?}` | `{request: Request}` | Answers a pending request. `by` names the answering client in the audit log. |
+| `request.get` | `{request_id}` | `{request: Request, session, turn?, opened_at, answered_at?}` | One request in any state (`request.get.v1`): the decision, who gave it and when. For a client that asks again after its answer got no reply. |
 | `events.subscribe` | `{filter?: {sessions?, types?}, after_cursor?}` | `{subscription, cursor}` | Streams `event` notifications. With `after_cursor`, first replays every stored event with a larger cursor (`0` = everything), then goes live without gaps or duplicates. Without it, live only. |
 | `events.unsubscribe` | `{subscription}` | `{ok}` | |
 | `events.read` | `{session, after_seq?, limit?}` | `{events, more}` | Paged replay of one session by `seq` (limit default 500, max 5000). |
@@ -125,6 +127,7 @@ names the session in its arguments, the call fails. It cannot see one that does 
 - Earlier history is not imported. The event log starts at the point of continuation.
 - Its process is never stopped for being idle or to make room, because work the CLI scheduled for later
   lives only there. It starts again on the next turn after a daemon restart.
+- `session.configure` changes its model, effort or `claude_permission_mode` while it runs.
 - `session.close` gives the native session back. It refuses during a turn, with a pending request or
   with background work, and succeeds only when the process is gone. The auriga session then stays `ended`.
 
@@ -163,7 +166,13 @@ The session state has five possible values.
   `default`, `acceptEdits`, `plan`, `auto`, `dontAsk` or `bypassPermissions`. The CLI runs in exactly that
   mode, in place of `mode`. auriga then adds no `always_ask` defaults and answers nothing by itself:
   Claude's rules and hooks decide what is asked, and a person answers it. For a session that comes from
-  Claude's own UI and should ask neither more nor less than there. It is kept for resumes.
+  Claude's own UI and should ask neither more nor less than there. It is kept for resumes, and follows
+  Claude: when an answer changes the mode (an approved plan, a rule for the session), the policy holds the new one.
+- `session.configure {session, model | effort | claude_permission_mode}` (Claude only, `claude.live_settings.v1`) changes one
+  setting, also during a turn. A running CLI confirms the change before it is stored; when it refuses or does not answer,
+  the call fails and the stored value stays. Without a running CLI the value is stored for the next start, and an unknown
+  model shows only then. `bypassPermissions` is refused unless the session has it or had it before
+  (`claude_bypass_available`), as in Claude's own UI. Who may ask for a freer mode is the client's rule, not auriga's.
 - `allow_dirs` → `--add-dir`. `network: false` → `--disallowedTools WebFetch WebSearch`.
 - `allow_api_keys: false` (default) strips `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, `XAI_API_KEY`, … and any `*_API_KEY` from the CLI's environment, so it runs on the
@@ -188,6 +197,7 @@ Every event:
 | `session.created` | `info: SessionInfo` | Always `seq` 1. |
 | `session.state` | `state`, `limited?` | |
 | `session.native` | `native_id`, `model?` | The provider's session id is known, or changed (lost resume). |
+| `session.settings` | `model?`, `effort?`, `claude_permission_mode?` | One of them changed. Holds the current value of each. |
 | `session.notice` | `level` (`info`/`warning`/`error`), `code`, `message` | Codes: `resume_lost`, `idle_stopped`, `evicted`, `stopped`, `daemon_restarted`, `steered`, `api_retry`, `compacted`. |
 | `turn.started` | `input` | |
 | `item.started` | `item` | |
@@ -229,7 +239,7 @@ with `item.completed` (`state: "answered"` or `"cancelled"`). While any is pendi
 | `state` | `pending`, `answered`, `cancelled`. |
 | `options` | The decisions it accepts. Approvals: `allow`, `allow_for_session`, `deny`, `deny_and_stop`. Questions: `answer`, `deny`, `deny_and_stop`. |
 | `request_kind` | `approval` or `question`. |
-| approval fields | `approval_kind` (`command`/`file`/`tool`/`network`), `title`, `detail?`, `tool_name`, `input`, `item_id?` (the tool item it gates), `blocked_path?`, `reason?` |
+| approval fields | `approval_kind` (`command`/`file`/`tool`/`network`), `title`, `detail?`, `tool_name`, `input`, `item_id?` (the tool item it gates), `blocked_path?`, `reason?`, `session_updates?` (exactly what `allow_for_session` without a `rule` adds, as the provider writes it; Claude can propose `setMode`, which changes the permission mode) |
 | question fields | `questions: [{question, header?, options: [{label, description?}], multi_select, free_text}]`, `item_id?` |
 | `decision`, `answered_by` | Set once answered. `answered_by` is the client's `by`, `policy`, or `auriga` (withdrawn by an interrupt or restart). |
 

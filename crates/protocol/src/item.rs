@@ -229,6 +229,10 @@ pub struct Approval {
     /// Why the provider asked (a rule, the mode, …), if it said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Exactly what `allow_for_session` without a `rule` adds, in the provider's own words (Claude:
+    /// permission updates; a `setMode` one changes the permission mode). Absent when not known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_updates: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
