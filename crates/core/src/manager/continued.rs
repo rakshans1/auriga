@@ -28,19 +28,33 @@ const START_WORDS: usize = 5;
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Note {
+    #[serde(default)]
     session_id: String,
     /// The start of the process as `ps` writes it, in UTC. Tells it from a later one with its pid.
     #[serde(default)]
     proc_start: String,
 }
 
-fn read_note(config: Option<&Path>, pid: u32) -> Option<Note> {
-    let path = config?.join("sessions").join(format!("{pid}.json"));
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+/// `Ok(None)`: it wrote none. An error is not that: the CLI rewrites the file in place, so a read
+/// can find half of it.
+fn read_note(config: Option<&Path>, pid: u32) -> std::io::Result<Option<Note>> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    match std::fs::read(config.join("sessions").join(format!("{pid}.json"))) {
+        Ok(text) => Ok(Some(serde_json::from_slice(&text)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The pid of a process, in `ps -o pid=,lstart=,args=` lines, that has this native session open.
-fn owner_in(processes: &str, native: &str, note: impl Fn(u32) -> Option<Note>) -> Option<u32> {
+/// One whose note cannot be read counts: it may.
+fn owner_in(
+    processes: &str,
+    native: &str,
+    note: impl Fn(u32) -> std::io::Result<Option<Note>>,
+) -> Option<u32> {
     processes.lines().find_map(|line| {
         let mut words = line.split_whitespace();
         let pid = words.next()?.parse().ok()?;
@@ -57,7 +71,10 @@ fn owner_in(processes: &str, native: &str, note: impl Fn(u32) -> Option<Note>) -
         if !words.iter().take(OWNER_NAME_WORDS).any(runs_it) {
             return None;
         }
-        if let Some(note) = note(pid) {
+        let Ok(note) = note(pid) else {
+            return Some(pid);
+        };
+        if let Some(note) = note {
             if note.session_id.eq_ignore_ascii_case(native) {
                 return Some(pid);
             }
@@ -479,7 +496,7 @@ mod tests {
         let id = "11111111-2222-4333-8444-555555555555";
         const START: &str = "Mon Jan  5 09:00:00 2026";
         let listed = |args: &str| format!("  1 {START} /sbin/launchd\n 42 {START} {args}\n");
-        let owner = |args: &str| owner_in(&listed(args), id, |_| None);
+        let owner = |args: &str| owner_in(&listed(args), id, |_| Ok(None));
         for args in [
             format!("claude --resume {id}"),
             format!(
@@ -508,10 +525,10 @@ mod tests {
         let other = "99999999-2222-4333-8444-555555555555";
         let noted = |args: &str, session: &str, start: &str| {
             owner_in(&listed(args), id, |pid| {
-                (pid == 42).then(|| Note {
+                Ok((pid == 42).then(|| Note {
                     session_id: session.into(),
                     proc_start: start.into(),
-                })
+                }))
             })
         };
         let resumed = format!("claude --resume {id}");
@@ -521,6 +538,14 @@ mod tests {
             Some(42)
         );
         assert_eq!(noted("claude", id, ""), Some(42));
+        // Half a note says nothing, so the process may have it.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sessions")).unwrap();
+        std::fs::write(dir.path().join("sessions/42.json"), r#"{"pid":42,"sess"#).unwrap();
+        let read = |pid| read_note(Some(dir.path()), pid);
+        assert_eq!(owner_in(&listed("claude"), id, read), Some(42));
+        std::fs::remove_file(dir.path().join("sessions/42.json")).unwrap();
+        assert_eq!(owner_in(&listed("claude"), id, read), None);
         // The note of an earlier process with this pid proves nothing.
         for start in ["Sun Jan  4 09:00:00 2026", ""] {
             assert_eq!(noted(&resumed, other, start), Some(42));

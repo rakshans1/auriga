@@ -34,6 +34,9 @@ struct Clear {
     uuid: String,
     /// The conversation claude opened for it.
     opened: Option<String>,
+    /// Claude announced a pass in the old conversation. Its answer to the clear when nothing
+    /// follows, else a turn it began by itself.
+    announced: bool,
 }
 
 #[derive(Default)]
@@ -85,7 +88,11 @@ impl Mapper {
     /// `/clear` was written to the CLI. Its answer is no turn: claude opens a new conversation,
     /// names it in `init`, and sends an empty `result`.
     pub fn sent_clear(&mut self, uuid: String) {
-        self.clear = Some(Clear { uuid, opened: None });
+        self.clear = Some(Clear {
+            uuid,
+            opened: None,
+            announced: false,
+        });
     }
 
     /// Map one stdout message (not a control_response). Returns the events and, for a
@@ -96,6 +103,16 @@ impl Mapper {
     ) -> (Vec<DriverEvent>, Option<(String, PendingPermission)>) {
         let mut out = Vec::new();
         let mut perm = None;
+        let own_turn = matches!(
+            str_at(m, "type"),
+            Some("stream_event" | "assistant" | "user" | "control_request")
+        ) || is_own_turn(m);
+        if own_turn
+            && let Some(clear) = &mut self.clear
+            && std::mem::take(&mut clear.announced)
+        {
+            out.push(DriverEvent::TurnBegan);
+        }
         match str_at(m, "type") {
             Some("system") => self.on_system(m, &mut out),
             Some("stream_event") => self.on_stream(m, &mut out),
@@ -137,7 +154,10 @@ impl Mapper {
                 // background task finishes.
                 if !self.turn_open {
                     self.turn_open = true;
-                    out.push(DriverEvent::TurnBegan);
+                    match &mut self.clear {
+                        Some(clear) => clear.announced = true,
+                        None => out.push(DriverEvent::TurnBegan),
+                    }
                 }
             }
             Some("background_tasks_changed") => {
@@ -367,8 +387,7 @@ impl Mapper {
         // Unknown uuids (or none) answer everything, so a turn can never hang on bookkeeping.
         // Except a turn claude began by itself: it names its origin and answers no message, so
         // what was sent meanwhile is still to come.
-        let own_turn = answered.is_empty()
-            && m.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification");
+        let own_turn = answered.is_empty() && is_own_turn(m);
         if self.awaiting.iter().any(|u| answered.contains(u)) {
             self.awaiting.retain(|u| !answered.contains(u));
         } else if !own_turn {
@@ -420,9 +439,15 @@ impl Mapper {
         let Some(clear) = &self.clear else {
             return false;
         };
-        let ours = clear.opened.is_some() || answered.contains(&clear.uuid) || !self.turn_open;
+        let ours = clear.opened.is_some()
+            || clear.announced
+            || answered.contains(&clear.uuid)
+            || !self.turn_open;
         if !ours {
             return false;
+        }
+        if clear.announced {
+            self.turn_open = false;
         }
         if let Some(total) = m.get("total_cost_usd").and_then(Value::as_f64) {
             self.cost_so_far = total;
@@ -440,7 +465,7 @@ impl Mapper {
                         .unwrap_or("claude did not open a new conversation")
                         .to_owned(),
                 });
-                // Its `init` named the same conversation and so opened a turn, which ends here.
+                // A turn that is still open ends with this result.
                 !self.turn_open
             }
         }
@@ -473,6 +498,11 @@ impl Mapper {
         });
         Some((key, pending))
     }
+}
+
+/// The `result` of a turn that a background task caused.
+fn is_own_turn(m: &Value) -> bool {
+    m.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification")
 }
 
 fn str_at<'a>(v: &'a Value, key: &str) -> Option<&'a str> {

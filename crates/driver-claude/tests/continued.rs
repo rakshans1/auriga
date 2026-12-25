@@ -511,7 +511,12 @@ async fn a_clear_waits_for_nobody_and_takes_no_message() {
 #[tokio::test]
 async fn a_failed_clear_leaves_the_old_conversation() {
     // Late: the answer comes after the timeout, while the process is being stopped.
-    for (how, live) in [("keep", true), ("exit", false), ("2500", false)] {
+    for (how, live) in [
+        ("keep", true),
+        ("exit", false),
+        ("ask", false),
+        ("2500", false),
+    ] {
         const NATIVE: &str = "11111111-2222-4333-8444-000000000014";
         let dir = tempfile::tempdir().unwrap();
         let env = [("FAKE_CLAUDE_CLEAR", how), ("FAKE_CLAUDE_NOTE", "1")];
@@ -536,6 +541,9 @@ async fn a_failed_clear_leaves_the_old_conversation() {
             "{how}"
         );
         assert_eq!(all[0].native_id.as_deref(), Some(NATIVE));
+        // Nothing of it stays behind: no turn, no request that nobody can answer.
+        assert!(all[0].turns == 0 && all[0].pending_requests == 0, "{how}");
+        assert_ne!(all[0].state, SessionState::NeedsYou, "{how}");
         let mut rx = events(&m, &s.id);
         m.start_turn(&s.id, Input::text("two")).await.unwrap();
         let done = until(&mut rx, terminal).await;
@@ -553,7 +561,7 @@ async fn a_daemon_that_dies_during_a_clear_keeps_the_old_session() {
     const NATIVE: &str = "11111111-2222-4333-8444-000000000015";
     let dir = tempfile::tempdir().unwrap();
     let cfg = config(dir.path(), &[("FAKE_CLAUDE_CLEAR", "600")], LONG);
-    // Its own runtime: dropping it ends every task at once, as a kill does.
+    // Its own runtime: dropping it ends every task at once.
     let (tx, rx) = std::sync::mpsc::channel();
     let cwd = dir.path().to_owned();
     std::thread::spawn(move || {
@@ -596,4 +604,56 @@ async fn a_daemon_that_dies_during_a_clear_keeps_the_old_session() {
         m.get_session(&id).unwrap().session.native_id.as_deref(),
         Some(NATIVE)
     );
+}
+
+/// A turn claude began just before it read the clear belongs to the old conversation, whole.
+#[tokio::test]
+async fn a_turn_of_its_own_before_the_clear_stays_in_the_old_session() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000016";
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), &[("FAKE_CLAUDE_CLEAR", "own")], LONG).await;
+    let old = m
+        .create_session(params(dir.path(), NATIVE))
+        .await
+        .unwrap()
+        .session;
+    let new = m.clear_session(&old.id, labels("new")).await.unwrap();
+    let mut rx = events(&m, &old.id);
+    let began = until(&mut rx, |b| matches!(b, EventBody::TurnStarted { .. })).await;
+    let done = until(&mut rx, terminal).await;
+    assert!(began.turn == done.turn);
+    assert!(matches!(
+        &done.body,
+        EventBody::TurnTerminal { failure: None, .. }
+    ));
+    assert_eq!(m.get_session(&old.id).unwrap().session.turns, 1);
+    assert_eq!(m.get_session(&new.id).unwrap().session.turns, 0);
+    assert_eq!(new.active_turn_id, None);
+}
+
+/// Stopping everything while a process changes its session stops that process too.
+#[tokio::test]
+async fn stopping_everything_finds_a_process_that_is_handed_over() {
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000017";
+    for delay in ["0", "5", "20"] {
+        let dir = tempfile::tempdir().unwrap();
+        let env = [("FAKE_CLAUDE_CLEAR", delay), ("FAKE_CLAUDE_NOTE", "1")];
+        let m = manager(dir.path(), &env, LONG).await;
+        let s = m
+            .create_session(params(dir.path(), NATIVE))
+            .await
+            .unwrap()
+            .session;
+        let (cleared, _) = tokio::join!(m.clear_session(&s.id, labels("new")), async {
+            tokio::time::sleep(Duration::from_millis(delay.parse().unwrap())).await;
+            m.stop_all().await
+        });
+        // Whichever came first; a clear that came last has a process of its own again.
+        if m.live_count() > 0 {
+            assert!(cleared.is_ok());
+            m.shutdown().await;
+        }
+        assert_eq!(m.live_count(), 0);
+        assert!(noted(dir.path()).iter().all(|p| !alive(p)), "{delay}");
+    }
 }

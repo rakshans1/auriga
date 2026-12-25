@@ -128,6 +128,14 @@ impl Rt {
     fn may_stop(&self) -> bool {
         self.current.is_none() && self.pending.is_empty() && self.background == 0 && !self.keep
     }
+
+    /// Requests that no turn's end will settle: background work asked them, and its process ends.
+    fn take_requests_without_turn(&mut self) -> Vec<RequestId> {
+        if self.current.is_some() {
+            return Vec::new();
+        }
+        self.pending.drain().map(|(_, r)| r).collect()
+    }
 }
 
 impl Sess {
@@ -594,9 +602,9 @@ impl SessionManager {
 
     /// Interrupt every running turn and stop every process. Sessions stay resumable.
     pub async fn stop_all(&self) -> StopAllResult {
-        let all: Vec<Arc<Sess>> = self.inner.sessions_map().values().cloned().collect();
+        let mut seen = HashSet::new();
         let mut stopped = Vec::new();
-        for sess in all {
+        while let Some(sess) = self.inner.unseen(&mut seen) {
             let (live, working) = {
                 let rt = sess.rt();
                 (rt.is_live, rt.current.is_some())
@@ -613,8 +621,8 @@ impl SessionManager {
 
     /// Stop every process (daemon shutdown).
     pub async fn shutdown(&self) {
-        let all: Vec<Arc<Sess>> = self.inner.sessions_map().values().cloned().collect();
-        for sess in all {
+        let mut seen = HashSet::new();
+        while let Some(sess) = self.inner.unseen(&mut seen) {
             let _ = self.inner.interrupt(&sess).await;
             self.inner.stop_process(&sess, None).await;
         }
@@ -1139,6 +1147,18 @@ impl Inner {
         });
     }
 
+    /// A session not in `seen` yet, which it joins. Asked again after each one, because a clear
+    /// can move a process to a new session meanwhile.
+    fn unseen(&self, seen: &mut HashSet<SessionId>) -> Option<Arc<Sess>> {
+        let next = self
+            .sessions_map()
+            .values()
+            .find(|s| !seen.contains(&s.id))
+            .cloned()?;
+        seen.insert(next.id.clone());
+        Some(next)
+    }
+
     /// Stop the least recently active idle process when the live cap is reached.
     async fn make_room(&self, except: &SessionId) {
         let candidates: Vec<Arc<Sess>> = self.sessions_map().values().cloned().collect();
@@ -1172,7 +1192,7 @@ impl Inner {
 
     async fn detach(&self, sess: &Arc<Sess>, notice: Option<&str>) -> Result<()> {
         let mut live = sess.live.lock().await;
-        let l = {
+        let (l, asked) = {
             let mut rt = sess.rt();
             if notice.is_some_and(|n| matches!(n, "evicted" | "idle_stopped"))
                 && rt.current.is_some()
@@ -1189,8 +1209,9 @@ impl Inner {
             }
             rt.is_live = false;
             rt.clearing = None;
-            l
+            (l, rt.take_requests_without_turn())
         };
+        self.withdraw(sess, asked);
         if let Err(f) = l.close().await {
             sess.rt().detach_failed = true;
             return Err(f.into());
@@ -1234,7 +1255,7 @@ impl Inner {
         generation: u64,
         exit: Option<(Option<i32>, String)>,
     ) {
-        let (turn, expected) = {
+        let (turn, expected, asked) = {
             let mut rt = sess.rt();
             if rt.generation != generation {
                 return;
@@ -1242,13 +1263,23 @@ impl Inner {
             let expected = rt.closing_gen == Some(generation) || rt.interrupting;
             rt.is_live = false;
             rt.clearing = None;
-            (rt.current.clone(), expected)
+            let asked = rt.take_requests_without_turn();
+            (rt.current.clone(), expected, asked)
         };
+        self.withdraw(sess, asked);
         {
             // A crashed process leaves its Live in the slot.
             let mut live = sess.live.lock().await;
-            if sess.rt().generation == generation {
-                live.take();
+            let left = if sess.rt().generation == generation {
+                live.take()
+            } else {
+                None
+            };
+            // Its output ended, which does not prove that it did.
+            if let Some(l) = left
+                && l.close().await.is_err()
+            {
+                sess.rt().detach_failed = true;
             }
         }
         let Some(turn) = turn else { return };
@@ -1572,6 +1603,16 @@ impl Inner {
         if working {
             self.set_state(&sess.id, SessionState::Working, None);
         }
+    }
+
+    fn withdraw(&self, sess: &Arc<Sess>, asked: Vec<RequestId>) {
+        if asked.is_empty() {
+            return;
+        }
+        for rid in &asked {
+            self.cancel_request(rid);
+        }
+        self.set_state(&sess.id, SessionState::Idle, None);
     }
 
     fn cancel_request(&self, rid: &RequestId) {

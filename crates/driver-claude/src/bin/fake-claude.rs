@@ -8,7 +8,8 @@
 //! - `background`: starts a background task, ends the turn, and begins a turn by itself when the
 //!   task finishes 400 ms later.
 //! - `/clear`: goes on in a new session with the same process, as claude 2.1.358 does.
-//!   `FAKE_CLAUDE_CLEAR=keep` stays in the old one, `=exit` ends the process instead, and a number
+//!   `FAKE_CLAUDE_CLEAR=keep` stays in the old one, `=exit` ends the process instead, `=ask` has
+//!   background work ask permission and never answers, `=own` runs a turn of its own first, and a number
 //!   answers that many milliseconds late, also after stdin closed.
 //! - anything else: replies `echo: <text>`.
 //!
@@ -112,6 +113,13 @@ impl Fake {
                 return self.result(uuid, true, "completed", "cannot clear now");
             }
             "exit" => std::process::exit(3),
+            "ask" => {
+                out(
+                    json!({"type":"control_request","request_id":"perm-bg","request":{"subtype":"can_use_tool","tool_name":"Write","input":{},"tool_use_id":"toolu_bg"}}),
+                );
+                return;
+            }
+            "own" => self.own_turn(),
             _ => std::thread::sleep(Duration::from_millis(how.parse().unwrap_or(0))),
         }
         out(
