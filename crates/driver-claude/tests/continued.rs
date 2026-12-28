@@ -883,6 +883,8 @@ async fn a_clear_never_brings_a_freer_mode() {
         (":bypassPermissions", Default, false),
         (":bypassPermissions", Default, true),
         ("status:bypassPermissions", Default, false),
+        ("after:bypassPermissions", Default, false),
+        ("after:auto", Default, false),
         (":auto", Default, false),
         (":acceptEdits", Plan, false),
         ("status:auto", AcceptEdits, true),
@@ -939,12 +941,24 @@ async fn a_clear_never_brings_a_freer_mode() {
 async fn a_clear_follows_a_stricter_mode() {
     use ClaudePermissionMode::*;
     const NATIVE: &str = "11111111-2222-4333-8444-000000000022";
-    for (how, now) in [(":default", Default), ("0", AcceptEdits)] {
+    for (how, now) in [
+        (":default", Default),
+        ("status:default", Default),
+        ("after:default", Default),
+        ("0", AcceptEdits),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let m = manager(dir.path(), &[("FAKE_CLAUDE_CLEAR", how)], LONG).await;
         let old = in_mode(&m, dir.path(), NATIVE, AcceptEdits).await;
         let new = m.clear_session(&old.id, labels("new")).await.unwrap();
         assert_eq!(new.policy.claude_permission_mode, Some(now), "{how}");
+        // The ended one keeps its own, for the day it is opened again.
+        let ended = m.get_session(&old.id).unwrap().session;
+        assert_eq!(
+            ended.policy.claude_permission_mode,
+            Some(AcceptEdits),
+            "{how}"
+        );
         assert_eq!(told(dir.path()), ["/clear"], "{how}");
         assert!(notices(&m, &new.id).is_empty(), "{how}");
         m.shutdown().await;

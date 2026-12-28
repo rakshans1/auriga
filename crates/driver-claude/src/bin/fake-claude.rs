@@ -20,7 +20,8 @@
 //! `FAKE_CLAUDE_SETTING=late` confirms a changed setting only when the next message arrives, `=other`
 //! confirms the permission mode `default` whatever was asked, `=refuse` refuses every permission mode.
 //! `FAKE_CLAUDE_CLEAR=<how>:<mode>` goes to that mode by itself: with `/clear`, with `turn` as
-//! `<how>` when the next turn begins, with `again` both times. `status` reports it before the new conversation too.
+//! `<how>` when the next turn begins, with `again` both times. `status` reports it before the new conversation too,
+//! `after` only after that has begun.
 //! `FAKE_CLAUDE_LOG=<file>` appends every stdin line.
 
 use serde_json::{Value, json};
@@ -166,7 +167,7 @@ impl Fake {
         if ["turn", "again"].contains(&how) {
             self.then_mode = Some(mode.to_owned());
         }
-        if how != "turn" && !mode.is_empty() {
+        if !["turn", "after"].contains(&how) && !mode.is_empty() {
             self.mode = mode.to_owned();
         }
         match how {
@@ -193,6 +194,10 @@ impl Fake {
         self.session = format!("cleared-{}-{}", std::process::id(), self.n);
         self.note();
         self.init();
+        if how == "after" {
+            self.mode = mode.to_owned();
+            self.status();
+        }
         let u = self.uuid();
         out(
             json!({"type":"result","subtype":"success","is_error":false,"num_turns":0,"session_id":self.session,"total_cost_usd":0.001,"usage":{},"uuid":u,"result":""}),

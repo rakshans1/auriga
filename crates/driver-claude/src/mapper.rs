@@ -34,7 +34,7 @@ struct Clear {
     uuid: String,
     /// The conversation claude opened for it.
     opened: Option<String>,
-    /// The mode claude reported for the new conversation.
+    /// The mode claude last reported for the new conversation.
     mode: Option<ClaudePermissionMode>,
     /// Claude announced a pass in the old conversation. Its answer to the clear when nothing
     /// follows, else a turn it began by itself.
@@ -165,7 +165,11 @@ impl Mapper {
                     }
                 }
             }
-            Some("status") => out.extend(mode_in(m).map(DriverEvent::PermissionMode)),
+            Some("status") => match (&mut self.clear, mode_in(m)) {
+                // About the new conversation, which has no session yet. The last word counts.
+                (Some(clear), Some(mode)) if clear.opened.is_some() => clear.mode = Some(mode),
+                (_, mode) => out.extend(mode.map(DriverEvent::PermissionMode)),
+            },
             Some("background_tasks_changed") => {
                 if let Some(tasks) = m.get("tasks").and_then(Value::as_array) {
                     out.push(DriverEvent::BackgroundTasks(tasks.len() as u32));

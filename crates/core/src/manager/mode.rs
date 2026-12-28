@@ -30,9 +30,7 @@ impl Inner {
             if let Some(clearing) = &mut rt.clearing {
                 // Which conversation it is for shows with the answer to the clear.
                 clearing.reported = Some(mode);
-                if more {
-                    return;
-                }
+                return;
             }
             // From before Claude read the request to go back.
             if more && rt.going_back.is_some() {
