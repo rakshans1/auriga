@@ -129,6 +129,20 @@ impl ClaudePermissionMode {
             Self::BypassPermissions => "bypassPermissions",
         }
     }
+
+    /// Whether Claude does more here without asking than in `other`. `Plan` counts as more than
+    /// `Default`: in a session that has bypass available it asks nothing.
+    pub fn allows_more_than(self, other: Self) -> bool {
+        let rank = |mode| match mode {
+            Self::DontAsk => 0,
+            Self::Default => 1,
+            Self::Plan => 2,
+            Self::AcceptEdits => 3,
+            Self::Auto => 4,
+            Self::BypassPermissions => 5,
+        };
+        rank(self) > rank(other)
+    }
 }
 
 /// Per-session approval policy.

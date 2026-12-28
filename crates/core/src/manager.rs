@@ -8,6 +8,7 @@
 mod attachments;
 mod continued;
 mod imports;
+mod mode;
 mod strict;
 use crate::clock;
 use crate::driver::{Driver, DriverEvent, Live, ProbeSpec, SessionSpec, Setting};
@@ -126,6 +127,13 @@ struct Rt {
     clearing: Option<continued::Clearing>,
     /// Callers that wait for the CLI to confirm a setting, by request key.
     configuring: HashMap<String, oneshot::Sender<std::result::Result<(), Failure>>>,
+    /// After a clear, until the first turn does something: the mode from before it. The new
+    /// conversation gets none that allows more, unless somebody chooses it.
+    at_most: Option<ClaudePermissionMode>,
+    /// The CLI was told to go back to this mode, by request key, and has not answered yet.
+    going_back: Option<(String, ClaudePermissionMode)>,
+    /// This process was told so before.
+    went_back: bool,
 }
 
 impl Rt {
@@ -511,7 +519,14 @@ impl SessionManager {
         };
         let key = clock::new_id("set");
         let (done, answer) = oneshot::channel();
-        sess.rt().configuring.insert(key.clone(), done);
+        {
+            let mut rt = sess.rt();
+            rt.configuring.insert(key.clone(), done);
+            if matches!(setting, Setting::PermissionMode(_)) {
+                // Claude can report the new mode before it confirms it.
+                rt.at_most = None;
+            }
+        }
         if let Err(f) = l.configure(&key, &setting).await {
             sess.rt().configuring.remove(&key);
             return Err(f.into());
@@ -1262,6 +1277,8 @@ impl Inner {
             rt.is_live = true;
             rt.background = 0;
             rt.keep = keep;
+            // It was started in the stored mode.
+            (rt.at_most, rt.going_back, rt.went_back) = (None, None, false);
             rt.last_activity = Some(Instant::now());
             rt.generation
         };
@@ -1272,9 +1289,9 @@ impl Inner {
         let mut events = opened.events;
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                if let DriverEvent::Cleared { native_id } = ev {
+                if let DriverEvent::Cleared { native_id, mode } = ev {
                     // The process and everything it says from here on belong to another session.
-                    if let Some(next) = inner.hand_over(&sess, generation, &native_id).await {
+                    if let Some(next) = inner.hand_over(&sess, generation, &native_id, mode).await {
                         (sess, generation) = next;
                     }
                     continue;
@@ -1445,35 +1462,6 @@ impl Inner {
         }
     }
 
-    /// Claude reported its permission mode. A process that is being stopped has no say any more.
-    fn follow_mode(&self, sess: &Arc<Sess>, mode: ClaudePermissionMode) {
-        let id = &sess.id;
-        if !sess.rt().is_live {
-            return;
-        }
-        let bypass = ClaudePermissionMode::BypassPermissions;
-        if mode == bypass
-            && let Ok(info) = self.info(id)
-            && !info.policy.claude_bypass_available
-            && info
-                .policy
-                .claude_permission_mode
-                .is_some_and(|m| m != bypass)
-        {
-            // Nobody chose it for this session, so no later start gets it.
-            return self.notice(
-                id,
-                None,
-                NoticeLevel::Warning,
-                "unexpected_bypass",
-                "Claude reports bypassPermissions, which this session was not started with. It is not kept.".into(),
-            );
-        }
-        if let Err(e) = self.record_setting(id, Setting::PermissionMode(mode)) {
-            eprintln!("auriga: failed to store the permission mode of {id}: {e}");
-        }
-    }
-
     async fn on_driver_event(self: &Arc<Self>, sess: &Arc<Sess>, generation: u64, ev: DriverEvent) {
         let (turn, interrupting) = {
             let mut rt = sess.rt();
@@ -1485,6 +1473,17 @@ impl Inner {
         };
         let id = &sess.id;
         let t = turn.as_ref();
+        if t.is_some()
+            && matches!(
+                ev,
+                DriverEvent::ItemStarted(_)
+                    | DriverEvent::ItemCompleted(_)
+                    | DriverEvent::TurnEnded { .. }
+            )
+        {
+            // Every `init` comes before this. From here on a mode follows from what the turn does.
+            sess.rt().at_most = None;
+        }
         match ev {
             DriverEvent::Native { native_id, model } => {
                 let stored = self.store().get_session(id).ok().flatten();
@@ -1509,12 +1508,16 @@ impl Inner {
             DriverEvent::NotCleared { message } => {
                 let clearing = sess.rt().clearing.take();
                 if let Some(c) = clearing {
+                    if let Some(mode) = c.reported {
+                        self.follow_mode(sess, mode, true).await;
+                    }
                     let _ = c.done.send(Err(message));
                 }
             }
             DriverEvent::BackgroundTasks(n) => sess.rt().background = n,
-            DriverEvent::PermissionMode(mode) => self.follow_mode(sess, mode),
+            DriverEvent::PermissionMode(mode) => self.follow_mode(sess, mode, false).await,
             DriverEvent::Configured { key, result } => {
+                let result = self.went_back(sess, &key, result);
                 let stored = result.and_then(|setting| {
                     self.record_setting(id, setting)
                         .map_err(|e| Failure::new(FailureClass::ProviderError, e.to_string()))

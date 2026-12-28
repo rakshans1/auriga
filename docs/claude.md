@@ -83,7 +83,8 @@ the change. The `effort` of an assistant row in the transcript is what was used;
   session id), `background_tasks_changed`, the `SessionStart:clear` hooks, `system/init` with the new
   `session_id`, then an empty `result`. The process arguments keep the old id; Claude's note
   `<config dir>/sessions/<pid>.json` has the new one. `session.clear` relies on this; an id that changes
-  without being asked for is still a lost session.
+  without being asked for is still a lost session. Should a later version report a freer mode there, auriga
+  sets the one from before (`manager/mode.rs`); only the fake CLI does that so far.
 - `--resume <unknown id>` prints a `result` (`error_during_execution`, `errors: ["No conversation
   found with session ID: …"]`) **before** answering `initialize`, then exits 1.
 - Read-only commands (`ls`, `find` without side effects, `pwd`) and Read are allowed without a

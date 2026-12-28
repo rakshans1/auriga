@@ -141,6 +141,14 @@ has it open, by its arguments or by Claude's own note of the running process
   call fails and nothing changed. If it does not answer in 30 seconds, the process is stopped, the call fails
   once it is gone, and the old session resumes on its next turn. A daemon that dies during the call leaves
   the old session. After it, find the new one by its labels if the answer was lost.
+- With a `claude_permission_mode`, the new conversation never allows more than the old one did. When the CLI
+  reports a mode that does (or none), auriga tells it to go back before any message is written to it, and
+  `session.clear` answers once the CLI has confirmed that (notice `mode_set_back`). When it refuses, or does not
+  answer in 10 seconds, its process is stopped, with the background work it runs, and the next turn starts it in
+  the mode from before (notice `mode_not_set`; the session is returned with `live: false`). A mode the first
+  turn begins with is held to the same limit. `session.configure` lifts it. A session that never had
+  `bypassPermissions` is brought back from it the same way at any time. In order, from less to more: `dontAsk`,
+  `default`, `plan`, `acceptEdits`, `auto`, `bypassPermissions`.
 
 ### States
 
@@ -213,7 +221,7 @@ which a newer one stored such an event.
 | `session.state` | `state`, `limited?` | |
 | `session.native` | `native_id`, `model?` | The provider's session id is known, or changed (lost resume). |
 | `session.settings` | `model?`, `effort?`, `claude_permission_mode?` | One of them changed. Holds the current value of each. |
-| `session.notice` | `level` (`info`/`warning`/`error`), `code`, `message` | Codes: `resume_lost`, `idle_stopped`, `evicted`, `stopped`, `daemon_restarted`, `steered`, `api_retry`, `compacted`, `unexpected_bypass`. |
+| `session.notice` | `level` (`info`/`warning`/`error`), `code`, `message` | Codes: `resume_lost`, `idle_stopped`, `evicted`, `stopped`, `daemon_restarted`, `steered`, `api_retry`, `compacted`, `mode_set_back`, `mode_not_set`. |
 | `turn.started` | `input` | |
 | `item.started` | `item` | |
 | `item.delta` | `item_id`, `field` (`text` / `output`), `delta` | Append `delta` to the item's `text` (message, reasoning) or `output` (command, tool). |

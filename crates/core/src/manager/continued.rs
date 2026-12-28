@@ -3,6 +3,7 @@
 //! its native id or fail: they never fall back to a fresh one.
 use super::*;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 fn valid_native_id(id: &str) -> bool {
     // The id becomes a CLI argument. It must never read as a flag.
@@ -139,8 +140,13 @@ pub(super) struct Clearing {
     /// Labels of the session that takes the process over.
     labels: BTreeMap<String, String>,
     /// The new session, or why the CLI stayed in its conversation. Dropped when the process ends.
-    pub(super) done: oneshot::Sender<std::result::Result<SessionId, String>>,
+    pub(super) done: oneshot::Sender<std::result::Result<Moved, String>>,
+    /// The last permission mode Claude reported since it was asked.
+    pub(super) reported: Option<ClaudePermissionMode>,
 }
+
+/// The new session, and what still runs to bring Claude back to the mode from before.
+type Moved = (SessionId, Option<JoinHandle<()>>);
 
 impl SessionManager {
     pub(super) async fn continue_session(
@@ -300,7 +306,11 @@ impl Inner {
             {
                 let mut rt = sess.rt();
                 at_rest(&rt)?;
-                rt.clearing = Some(Clearing { labels, done });
+                rt.clearing = Some(Clearing {
+                    labels,
+                    done,
+                    reported: None,
+                });
             }
             match live.as_mut() {
                 Some(l) => l.clear().await,
@@ -319,7 +329,18 @@ impl Inner {
                     waited = Ok(answer.await);
                 }
                 match waited {
-                    Ok(Ok(Ok(new))) => return self.info(&new),
+                    Ok(Ok(Ok((new, back)))) => {
+                        if let Some(back) = back {
+                            let _ = back.await;
+                        }
+                        if self.sess(&new)?.rt().detach_failed {
+                            return Err(CoreError::InvalidState(
+                                "cleared, but the CLI process could not be confirmed stopped"
+                                    .into(),
+                            ));
+                        }
+                        return self.info(&new);
+                    }
                     Ok(Ok(Err(why))) => return Err(CoreError::InvalidState(why)),
                     Ok(Err(_)) => {
                         "the CLI process ended before it opened a new conversation".into()
@@ -349,6 +370,7 @@ impl Inner {
         sess: &Arc<Sess>,
         generation: u64,
         native: &str,
+        mode: Option<ClaudePermissionMode>,
     ) -> Option<(Arc<Sess>, u64)> {
         let mut old_live = sess.live.lock().await;
         let clearing = {
@@ -414,6 +436,8 @@ impl Inner {
                 return None;
             }
         };
+        let before = new.policy.claude_permission_mode;
+        let reported = mode.or(clearing.reported);
         let generation = {
             let mut old = sess.rt();
             let mut rt = next.rt();
@@ -423,12 +447,12 @@ impl Inner {
             rt.background = std::mem::take(&mut old.background);
             rt.configuring = std::mem::take(&mut old.configuring);
             rt.last_activity = Some(Instant::now());
+            rt.at_most = before;
             old.is_live = false;
             old.generation += 1;
             rt.generation
         };
         *new_live = old_live.take();
-        drop(new_live);
         drop(old_live);
         self.emit(
             &sess.id,
@@ -446,7 +470,21 @@ impl Inner {
                 info: Box::new(new),
             },
         );
-        let _ = clearing.done.send(Ok(id));
+        // The new conversation never allows more than the one before it. No message is written to
+        // the process before this, because `new_live` is still held.
+        let more = |to: &ClaudePermissionMode| reported.is_none_or(|m| m.allows_more_than(*to));
+        let back = match (before.filter(more), reported) {
+            (Some(to), _) => Some(self.go_back(&next, &mut new_live, to, reported).await),
+            (None, Some(mode)) => {
+                if let Err(e) = self.record_setting(&id, Setting::PermissionMode(mode)) {
+                    eprintln!("auriga: failed to store the permission mode of {id}: {e}");
+                }
+                None
+            }
+            (None, None) => None,
+        };
+        drop(new_live);
+        let _ = clearing.done.send(Ok((id, back)));
         Some((next, generation))
     }
 

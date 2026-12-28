@@ -34,8 +34,8 @@ struct Clear {
     uuid: String,
     /// The conversation claude opened for it.
     opened: Option<String>,
-    /// What claude reported about the new conversation. Told once it has a session.
-    then: Vec<DriverEvent>,
+    /// The mode claude reported for the new conversation.
+    mode: Option<ClaudePermissionMode>,
     /// Claude announced a pass in the old conversation. Its answer to the clear when nothing
     /// follows, else a turn it began by itself.
     announced: bool,
@@ -93,7 +93,7 @@ impl Mapper {
         self.clear = Some(Clear {
             uuid,
             opened: None,
-            then: Vec::new(),
+            mode: None,
             announced: false,
         });
     }
@@ -144,7 +144,7 @@ impl Mapper {
                     && self.session_id.as_deref() != Some(sid)
                 {
                     clear.opened = Some(sid.to_owned());
-                    on_mode(m, &mut clear.then);
+                    clear.mode = mode_in(m);
                     return;
                 }
                 if let Some(sid) = str_at(m, "session_id") {
@@ -154,7 +154,7 @@ impl Mapper {
                         model: str_at(m, "model").map(str::to_owned),
                     });
                 }
-                on_mode(m, out);
+                out.extend(mode_in(m).map(DriverEvent::PermissionMode));
                 // `init` opens every turn, including the ones claude begins by itself when a
                 // background task finishes.
                 if !self.turn_open {
@@ -165,7 +165,7 @@ impl Mapper {
                     }
                 }
             }
-            Some("status") => on_mode(m, out),
+            Some("status") => out.extend(mode_in(m).map(DriverEvent::PermissionMode)),
             Some("background_tasks_changed") => {
                 if let Some(tasks) = m.get("tasks").and_then(Value::as_array) {
                     out.push(DriverEvent::BackgroundTasks(tasks.len() as u32));
@@ -458,11 +458,10 @@ impl Mapper {
         if let Some(total) = m.get("total_cost_usd").and_then(Value::as_f64) {
             self.cost_so_far = total;
         }
-        match self.clear.take().and_then(|c| Some((c.opened?, c.then))) {
-            Some((native_id, then)) => {
+        match self.clear.take().and_then(|c| Some((c.opened?, c.mode))) {
+            Some((native_id, mode)) => {
                 self.session_id = Some(native_id.clone());
-                out.push(DriverEvent::Cleared { native_id });
-                out.extend(then);
+                out.push(DriverEvent::Cleared { native_id, mode });
                 true
             }
             None => {
@@ -872,11 +871,8 @@ pub fn permission_response(p: &PendingPermission, d: &Decision) -> Value {
 }
 
 /// `permissionMode` of `system/init` and `system/status`. A mode auriga does not know is skipped.
-fn on_mode(m: &Value, out: &mut Vec<DriverEvent>) {
-    let mode = m.get("permissionMode").cloned();
-    if let Some(mode) = mode.and_then(|v| serde_json::from_value(v).ok()) {
-        out.push(DriverEvent::PermissionMode(mode));
-    }
+fn mode_in(m: &Value) -> Option<ClaudePermissionMode> {
+    serde_json::from_value(m.get("permissionMode")?.clone()).ok()
 }
 
 /// Permission updates for "allow for session", always scoped to the session (never written

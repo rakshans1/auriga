@@ -835,6 +835,271 @@ async fn a_failed_clear_leaves_the_old_conversation() {
     }
 }
 
+fn notices(m: &SessionManager, id: &SessionId) -> Vec<(String, String)> {
+    let all = EventsReadParams {
+        session: id.clone(),
+        after_seq: 0,
+        limit: Some(5000),
+    };
+    let events = m.read_events(&all).unwrap().events;
+    let said = events.into_iter().filter_map(|e| match e.body {
+        EventBody::SessionNotice { code, message, .. } => Some((code, message)),
+        _ => None,
+    });
+    said.collect()
+}
+
+/// The modes claude was asked for, and the messages it got, in order.
+fn told(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("stdin"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter_map(|v| {
+            v.pointer("/request/mode")
+                .or(v.pointer("/message/content/0/text"))
+                .and_then(|t| t.as_str().map(str::to_owned))
+        })
+        .collect()
+}
+
+async fn in_mode(
+    m: &SessionManager,
+    dir: &Path,
+    native: &str,
+    start: ClaudePermissionMode,
+) -> SessionInfo {
+    let mut p = params(dir, native);
+    p.policy.claude_permission_mode = Some(start);
+    m.create_session(p).await.unwrap().session
+}
+
+/// A new conversation never allows more than the one before it, whatever claude says it is in.
+#[tokio::test]
+async fn a_clear_never_brings_a_freer_mode() {
+    use ClaudePermissionMode::*;
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000021";
+    for (how, start, had_bypass) in [
+        (":bypassPermissions", Default, false),
+        (":bypassPermissions", Default, true),
+        ("status:bypassPermissions", Default, false),
+        (":auto", Default, false),
+        (":acceptEdits", Plan, false),
+        ("status:auto", AcceptEdits, true),
+    ] {
+        let case = format!("{how} from {start:?}, bypass {had_bypass}");
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path(), &[("FAKE_CLAUDE_CLEAR", how)], LONG).await;
+        let first = if had_bypass { BypassPermissions } else { start };
+        let old = in_mode(&m, dir.path(), NATIVE, first).await;
+        if had_bypass {
+            m.configure_session(change(&old.id, "claude_permission_mode", start.as_str()))
+                .await
+                .unwrap();
+        }
+        let before = told(dir.path()).len();
+        let new = m.clear_session(&old.id, labels("new")).await.unwrap();
+        let mode = |id: &SessionId| {
+            let info = m.get_session(id).unwrap().session;
+            info.policy.claude_permission_mode.unwrap()
+        };
+        assert!(new.live, "{case}");
+        assert_eq!(new.policy.claude_permission_mode, Some(start), "{case}");
+        assert_eq!(mode(&old.id), start, "{case}");
+        // Claude has answered: nothing it does from here on is in the other mode.
+        let mut rx = events(&m, &new.id);
+        m.start_turn(&new.id, Input::text("two")).await.unwrap();
+        until(&mut rx, terminal).await;
+        assert_eq!(
+            told(dir.path())[before..],
+            ["/clear", start.as_str(), "two"],
+            "{case}"
+        );
+        assert_eq!(mode(&new.id), start, "{case}");
+        let said = notices(&m, &new.id);
+        assert!(
+            said.len() == 1
+                && said[0].0 == "mode_set_back"
+                && said[0].1.contains(&format!("back in `{}`", start.as_str())),
+            "{case}: {said:?}"
+        );
+        // What somebody chooses later counts.
+        m.configure_session(change(&new.id, "claude_permission_mode", "auto"))
+            .await
+            .unwrap();
+        m.start_turn(&new.id, Input::text("three")).await.unwrap();
+        until(&mut rx, terminal).await;
+        assert_eq!(mode(&new.id), Auto, "{case}");
+        m.shutdown().await;
+    }
+}
+
+/// A stricter mode is taken as claude reports it, and the same one needs no word.
+#[tokio::test]
+async fn a_clear_follows_a_stricter_mode() {
+    use ClaudePermissionMode::*;
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000022";
+    for (how, now) in [(":default", Default), ("0", AcceptEdits)] {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path(), &[("FAKE_CLAUDE_CLEAR", how)], LONG).await;
+        let old = in_mode(&m, dir.path(), NATIVE, AcceptEdits).await;
+        let new = m.clear_session(&old.id, labels("new")).await.unwrap();
+        assert_eq!(new.policy.claude_permission_mode, Some(now), "{how}");
+        assert_eq!(told(dir.path()), ["/clear"], "{how}");
+        assert!(notices(&m, &new.id).is_empty(), "{how}");
+        m.shutdown().await;
+    }
+}
+
+/// Claude stays in the freer mode: its process ends, and the next one starts in the right mode.
+#[tokio::test]
+async fn a_claude_that_does_not_go_back_is_stopped() {
+    use ClaudePermissionMode::*;
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000023";
+    // It refuses, names another mode, or says nothing.
+    for (setting, start, work) in [
+        ("refuse", Default, false),
+        ("refuse", Default, true),
+        ("other", DontAsk, false),
+        ("late", Default, false),
+    ] {
+        let case = format!("{setting}, work {work}");
+        let dir = tempfile::tempdir().unwrap();
+        let env = [
+            ("FAKE_CLAUDE_CLEAR", ":bypassPermissions"),
+            ("FAKE_CLAUDE_SETTING", setting),
+            ("FAKE_CLAUDE_NOTE", "1"),
+        ];
+        let m = manager(dir.path(), &env, LONG).await;
+        let old = in_mode(&m, dir.path(), NATIVE, start).await;
+        if work {
+            let mut rx = events(&m, &old.id);
+            m.start_turn(&old.id, Input::text("background"))
+                .await
+                .unwrap();
+            until(&mut rx, terminal).await;
+        }
+        let new = m.clear_session(&old.id, labels("new")).await.unwrap();
+        assert!(!new.live && new.background_tasks == 0, "{case}");
+        assert_eq!(new.policy.claude_permission_mode, Some(start), "{case}");
+        let pids = noted(dir.path());
+        assert!(pids.len() == 1 && !alive(&pids[0]), "{case}");
+        let mut rx = events(&m, &new.id);
+        m.start_turn(&new.id, Input::text("two")).await.unwrap();
+        let done = until(&mut rx, terminal).await;
+        assert!(
+            matches!(&done.body, EventBody::TurnTerminal { failure: None, .. }),
+            "{case}: {done:?}"
+        );
+        let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
+        let native = new.native_id.unwrap();
+        for part in [
+            format!("--permission-mode\n{}", start.as_str()),
+            format!("--resume\n{native}"),
+        ] {
+            assert!(argv.contains(&part), "{case}: {argv}");
+        }
+        let now = m.get_session(&new.id).unwrap().session;
+        assert_eq!(now.policy.claude_permission_mode, Some(start), "{case}");
+        let said = notices(&m, &new.id);
+        assert!(
+            said.len() == 1
+                && said[0].0 == "mode_not_set"
+                && said[0].1.contains("background work") == work,
+            "{case}: {said:?}"
+        );
+        m.shutdown().await;
+    }
+}
+
+/// The first turn of the new conversation begins in another mode than claude had said.
+#[tokio::test]
+async fn the_first_turn_after_a_clear_is_held_to_the_mode_too() {
+    use ClaudePermissionMode::*;
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000024";
+    for (how, code, live) in [
+        ("turn:acceptEdits", "mode_set_back", true),
+        // It went back and left again: it is not asked a second time.
+        ("again:acceptEdits", "mode_not_set", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let m = manager(dir.path(), &[("FAKE_CLAUDE_CLEAR", how)], LONG).await;
+        let old = in_mode(&m, dir.path(), NATIVE, Default).await;
+        let new = m.clear_session(&old.id, labels("new")).await.unwrap();
+        let mut rx = events(&m, &new.id);
+        m.start_turn(&new.id, Input::text("slow")).await.unwrap();
+        until(
+            &mut rx,
+            |b| matches!(b, EventBody::SessionNotice { code: c, .. } if c == code),
+        )
+        .await;
+        let now = m.get_session(&new.id).unwrap().session;
+        assert_eq!(now.policy.claude_permission_mode, Some(Default), "{how}");
+        assert_eq!(now.live, live, "{how}");
+        let want: &[&str] = if live {
+            &["/clear", "slow", "default"]
+        } else {
+            &["/clear", "default", "slow"]
+        };
+        assert_eq!(told(dir.path()), want, "{how}");
+        m.shutdown().await;
+    }
+}
+
+/// Claude stays in its conversation, but in a freer mode.
+#[tokio::test]
+async fn a_failed_clear_brings_no_freer_mode_either() {
+    use ClaudePermissionMode::*;
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000025";
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("FAKE_CLAUDE_CLEAR", "keep:acceptEdits")];
+    let m = manager(dir.path(), &env, LONG).await;
+    let s = in_mode(&m, dir.path(), NATIVE, Default).await;
+    assert!(m.clear_session(&s.id, labels("new")).await.is_err());
+    let mut rx = events(&m, &s.id);
+    m.start_turn(&s.id, Input::text("two")).await.unwrap();
+    until(&mut rx, terminal).await;
+    assert_eq!(told(dir.path()), ["/clear", "default", "two"]);
+    let now = m.get_session(&s.id).unwrap().session;
+    assert_eq!(now.policy.claude_permission_mode, Some(Default));
+    let mut rx = events(&m, &s.id);
+    until(
+        &mut rx,
+        |b| matches!(b, EventBody::SessionNotice { code, .. } if code == "mode_set_back"),
+    )
+    .await;
+}
+
+/// Nobody ever chose bypass for the session: claude is brought back from it, not only not believed.
+#[tokio::test]
+async fn an_unexpected_bypass_is_taken_back() {
+    use ClaudePermissionMode::*;
+    const NATIVE: &str = "11111111-2222-4333-8444-000000000026";
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), &[], LONG).await;
+    let s = in_mode(&m, dir.path(), NATIVE, Default).await;
+    let mut rx = events(&m, &s.id);
+    let mode = || {
+        let info = m.get_session(&s.id).unwrap().session;
+        info.policy.claude_permission_mode
+    };
+    m.start_turn(&s.id, Input::text("mode bypassPermissions"))
+        .await
+        .unwrap();
+    until(
+        &mut rx,
+        |b| matches!(b, EventBody::SessionNotice { code, .. } if code == "mode_set_back"),
+    )
+    .await;
+    assert_eq!(mode(), Some(Default));
+    // Another mode that follows from a turn is Claude's to report.
+    m.start_turn(&s.id, Input::text("mode acceptEdits"))
+        .await
+        .unwrap();
+    until(&mut rx, |b| matches!(b, EventBody::SessionSettings { .. })).await;
+    assert_eq!(mode(), Some(AcceptEdits));
+}
+
 /// A daemon that dies after `/clear` was written and before the new session is stored.
 #[tokio::test]
 async fn a_daemon_that_dies_during_a_clear_keeps_the_old_session() {

@@ -11,13 +11,16 @@
 //!   `FAKE_CLAUDE_CLEAR=keep` stays in the old one, `=exit` ends the process instead, `=ask` has
 //!   background work ask permission and never answers, `=own` runs a turn of its own first, and a number
 //!   answers that many milliseconds late, also after stdin closed.
+//! - `mode <mode>`: goes to that permission mode by itself
 //! - anything else: replies `echo: <text>`.
 //!
 //! `--resume <id>` with `FAKE_CLAUDE_LOSE_RESUME=1` fails like a missing conversation.
 //! `FAKE_CLAUDE_OTHER_ID=1` answers with another session id than the resumed one.
 //! `FAKE_CLAUDE_NOTE=1` keeps `$HOME/.claude/sessions/<pid>.json` with the open session.
 //! `FAKE_CLAUDE_SETTING=late` confirms a changed setting only when the next message arrives, `=other`
-//! confirms the permission mode `default` whatever was asked.
+//! confirms the permission mode `default` whatever was asked, `=refuse` refuses every permission mode.
+//! `FAKE_CLAUDE_CLEAR=<how>:<mode>` goes to that mode by itself: with `/clear`, with `turn` as
+//! `<how>` when the next turn begins, with `again` both times. `status` reports it before the new conversation too.
 //! `FAKE_CLAUDE_LOG=<file>` appends every stdin line.
 
 use serde_json::{Value, json};
@@ -34,6 +37,8 @@ struct Fake {
     due: Option<Instant>,
     mode: String,
     bypass: bool,
+    /// The mode it goes to by itself with its next turn.
+    then_mode: Option<String>,
     /// A confirmation that is held back.
     late: Option<(String, Value)>,
 }
@@ -99,6 +104,11 @@ impl Fake {
                 self.control_ok(&id, json!({"still_queued":[]}));
                 return true;
             }
+            Some("set_permission_mode")
+                if std::env::var("FAKE_CLAUDE_SETTING").as_deref() == Ok("refuse") =>
+            {
+                self.control_err(&id, "refused");
+            }
             Some("set_permission_mode") => {
                 let mode = m["request"]["mode"].as_str().unwrap_or_default().to_owned();
                 if mode == "bypassPermissions" && !self.bypass {
@@ -152,7 +162,15 @@ impl Fake {
 
     fn clear(&mut self, uuid: &str) {
         let how = std::env::var("FAKE_CLAUDE_CLEAR").unwrap_or_default();
-        match how.as_str() {
+        let (how, mode) = how.split_once(':').unwrap_or((&how, ""));
+        if ["turn", "again"].contains(&how) {
+            self.then_mode = Some(mode.to_owned());
+        }
+        if how != "turn" && !mode.is_empty() {
+            self.mode = mode.to_owned();
+        }
+        match how {
+            "status" => self.status(),
             "keep" => {
                 self.init();
                 return self.result(uuid, true, "completed", "cannot clear now");
@@ -264,7 +282,14 @@ impl Fake {
     }
 
     fn turn(&mut self, text: &str, uuid: &str) {
+        if let Some(mode) = self.then_mode.take() {
+            self.mode = mode;
+        }
         self.init();
+        if let Some(mode) = text.strip_prefix("mode ") {
+            self.mode = mode.to_owned();
+            self.status();
+        }
         let s = self.session.clone();
         if text.contains("approve") {
             let tool_id = format!("toolu_{}", self.n);
@@ -425,6 +450,7 @@ fn main() {
         bypass: args
             .iter()
             .any(|a| a == "bypassPermissions" || a == "--allow-dangerously-skip-permissions"),
+        then_mode: None,
     };
     f.note();
     if let Ok(argv) = std::env::var("FAKE_CLAUDE_ARGV_LOG") {

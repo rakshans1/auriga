@@ -101,6 +101,8 @@ pub enum DriverEvent {
     /// after this one belongs to the new conversation.
     Cleared {
         native_id: String,
+        /// The permission mode the CLI reported with it.
+        mode: Option<ClaudePermissionMode>,
     },
     /// The CLI answered [`Live::clear`] and is still in the same conversation.
     NotCleared {
