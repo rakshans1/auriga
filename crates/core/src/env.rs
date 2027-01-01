@@ -6,6 +6,9 @@
 //!   the user's subscription sign-in.
 //! - `CLAUDE_CODE_ENTRYPOINT` names the consumer.
 //! - Variables a parent Claude Code session sets for its own children are removed.
+//! - A Claude session can ask for what the user's interactive shell exports (`Policy::claude_shell_env`).
+//!   It is read again for every start ([`shell_exports`]), only ever added ([`add_shell_exports`]), and
+//!   never stored or logged.
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -115,6 +118,136 @@ pub fn login_path_from(shell: &str, timeout: Duration) -> Option<String> {
     parse_marked_path(&out)
 }
 
+const ENV_MARKER: &[u8] = b"__AURIGA_ENV__\0";
+/// After the last variable, which ends with a NUL of its own.
+const ENV_END: &[u8] = b"\0__AURIGA_ENV_END__\0";
+
+/// What the user's interactive login shell exports when it starts in `cwd`, as a terminal there
+/// would have it. `base` is the environment the shell itself gets. `None` if the shell failed or
+/// timed out. Blocking: it runs the user's start files.
+pub fn shell_exports(
+    shell: &str,
+    cwd: &Path,
+    base: &BTreeMap<String, String>,
+    timeout: Duration,
+) -> Option<BTreeMap<String, String>> {
+    use std::os::unix::process::CommandExt;
+    let start = Instant::now();
+    let mut child = Command::new(shell)
+        .args([
+            "-ilc",
+            "printf '__AURIGA_ENV__\\0'; /usr/bin/env -0; printf '__AURIGA_ENV_END__\\0'",
+        ])
+        .current_dir(cwd)
+        .env_clear()
+        .envs(base)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .ok()?;
+    // Beside the wait, since something the start files left running can hold the pipe open. The end
+    // mark says that all is there: half a value would look like a whole one.
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            match out.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => all.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+            if let Some(vars) = parse_exports(&all) {
+                let _ = tx.send(vars);
+                break;
+            }
+        }
+    });
+    let vars = rx.recv_timeout(timeout).ok();
+    if vars.is_none() {
+        // With everything the start files began: they are one process group.
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    // Nobody waits for what the shell does when it ends.
+    std::thread::spawn(move || {
+        while matches!(child.try_wait(), Ok(None)) && start.elapsed() < timeout {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    });
+    vars
+}
+
+/// `None` until the end mark is there.
+fn parse_exports(out: &[u8]) -> Option<BTreeMap<String, String>> {
+    let find = |text: &[u8], mark: &[u8]| text.windows(mark.len()).rposition(|w| w == mark);
+    let end = find(out, ENV_END)?;
+    let at = find(&out[..end], ENV_MARKER)? + ENV_MARKER.len();
+    let vars: BTreeMap<String, String> = out[at..end]
+        .split(|b| *b == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok()?.split_once('='))
+        .filter(|(k, _)| !k.is_empty())
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    (!vars.is_empty()).then_some(vars)
+}
+
+/// Whether a variable of the shell stays out of a Claude session: it is about the shell or its
+/// terminal, or it decides which account and endpoint Claude uses, which the session says itself.
+fn stays_in_shell(name: &str) -> bool {
+    const SHELLS_OWN: &[&str] = &[
+        "_",
+        "SHLVL",
+        "PWD",
+        "OLDPWD",
+        "PATH",
+        "TERM",
+        "TERMINFO",
+        "COLORTERM",
+        "COLUMNS",
+        "LINES",
+        "TTY",
+        "GPG_TTY",
+        "WINDOWID",
+        "STY",
+        "TMUX",
+        "TMUX_PANE",
+        "PS1",
+        "PROMPT",
+    ];
+    SHELLS_OWN.contains(&name)
+        || ["TERM_PROGRAM", "GHOSTTY_", "P9K_", "ANTHROPIC_", "CLAUDE"]
+            .iter()
+            .any(|p| name.starts_with(p))
+}
+
+/// Add the shell's variables to a Claude session's environment. What is there already stays.
+/// Returns the names of those it added.
+pub fn add_shell_exports(
+    env: &mut BTreeMap<String, String>,
+    shell: BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut added = Vec::new();
+    for (k, v) in shell {
+        if !stays_in_shell(&k) && !env.contains_key(&k) {
+            added.push(k.clone());
+            env.insert(k, v);
+        }
+    }
+    added
+}
+
 fn parse_marked_path(out: &str) -> Option<String> {
     out.lines()
         .rev()
@@ -146,6 +279,82 @@ fn is_executable(p: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stand-in for the user's shell: start files that print, export, and then the command.
+    fn fake_shell(dir: &Path, start: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let file = dir.join("shell");
+        std::fs::write(&file, format!("#!/bin/sh\n{start}\neval \"$2\"\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        file.display().to_string()
+    }
+
+    #[test]
+    fn the_shell_adds_its_exports_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = fake_shell(
+            dir.path(),
+            "echo 'Welcome'; export SEEDS_API_KEY='a=b\nc'; export HOME=/elsewhere HERE=\"$(pwd -P)\" PATH=/odd:/usr/bin:/bin\n\
+             export ANTHROPIC_API_KEY=pays ANTHROPIC_BASE_URL=x CLAUDE_CODE_USE_BEDROCK=1 TERM=dumb TERM_PROGRAM=x SHLVL=9 BIG=$(printf '%0100000d' 1)",
+        );
+        let mut env = BTreeMap::from([
+            ("HOME".to_owned(), "/h".to_owned()),
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ]);
+        let got = shell_exports(&shell, dir.path(), &env, Duration::from_secs(10)).unwrap();
+        let added = add_shell_exports(&mut env, got);
+        assert!(added.contains(&"BIG".to_owned()) && !added.contains(&"HOME".to_owned()));
+        assert_eq!(env["SEEDS_API_KEY"], "a=b\nc");
+        assert_eq!(env["BIG"].len(), 100_000);
+        let here = std::fs::canonicalize(dir.path()).unwrap();
+        assert_eq!(env["HERE"], here.display().to_string());
+        assert_eq!(
+            (env["HOME"].as_str(), env["PATH"].as_str()),
+            ("/h", "/usr/bin:/bin")
+        );
+        for out in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "TERM",
+            "TERM_PROGRAM",
+            "SHLVL",
+            "PWD",
+        ] {
+            assert!(!env.contains_key(out), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_shell_that_hangs_or_fails_gives_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+        let start = Instant::now();
+        let hangs = fake_shell(dir.path(), "sleep 20");
+        assert!(shell_exports(&hangs, dir.path(), &base, Duration::from_millis(300)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let fails = fake_shell(dir.path(), "exit 3");
+        assert!(shell_exports(&fails, dir.path(), &base, Duration::from_secs(5)).is_none());
+        // A start file that leaves something running holds nobody up.
+        let leaves = fake_shell(dir.path(), "export A=1; sleep 20 &");
+        let start = Instant::now();
+        let got = shell_exports(&leaves, dir.path(), &base, Duration::from_secs(5)).unwrap();
+        assert!(got["A"] == "1" && start.elapsed() < Duration::from_secs(5));
+        // Nor does one that takes long to end.
+        let file = fake_shell(dir.path(), "export A=1; trap 'sleep 20' EXIT");
+        let start = Instant::now();
+        let got = shell_exports(&file, dir.path(), &base, Duration::from_secs(5)).unwrap();
+        assert!(got["A"] == "1" && start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn cut_off_exports_are_none() {
+        let whole = b"Hi__AURIGA_ENV__\0A=1\0KEY=long\0__AURIGA_ENV_END__\0later";
+        assert_eq!(parse_exports(whole).unwrap()["KEY"], "long");
+        for cut in 0..whole.len() - 5 {
+            assert_eq!(parse_exports(&whole[..cut]), None, "{cut}");
+        }
+    }
 
     #[test]
     fn strips_keys_and_parent_vars() {

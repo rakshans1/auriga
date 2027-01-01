@@ -48,6 +48,7 @@ impl Fixture {
                 dir: None,
             },
             resume: Some(THREAD.into()),
+            from_shell: Vec::new(),
             env: [
                 ("HOME".into(), root.display().to_string()),
                 ("CODEX_HOME".into(), home.display().to_string()),

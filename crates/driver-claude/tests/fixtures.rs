@@ -316,6 +316,7 @@ fn args_map_policy() {
             claude_permission_mode: None,
             claude_bypass_available: true,
             allow_api_keys: false,
+            claude_shell_env: false,
         }),
         account: rpc::Account {
             id: "default".into(),
@@ -324,6 +325,7 @@ fn args_map_policy() {
         },
         resume: Some("abc".into()),
         env: Default::default(),
+        from_shell: Vec::new(),
     };
     let mut own = spec.clone();
     own.policy = Policy::with_mode(PolicyMode::Ask);

@@ -178,6 +178,8 @@ impl SessionManager {
             Some(input) => Some(inner.prepare_input(&info, input).await?),
             None => None,
         };
+        // Before the lock, which is one for all sessions.
+        let (spec, shell_read) = inner.start_spec(&info).await?;
         {
             let _one = inner.continuing.lock().await;
             if let Some(open) = inner.store().open_native(&info.provider, &native)? {
@@ -188,10 +190,7 @@ impl SessionManager {
             no_other_owner(&native, inner.claude_home(&info)).await?;
             // Prove the resume before anything is recorded. A failure leaves no session behind.
             inner.make_room(&info.id).await;
-            let opened = driver
-                .open(inner.spec(&info)?)
-                .await
-                .map_err(CoreError::Failure)?;
+            let opened = driver.open(spec).await.map_err(CoreError::Failure)?;
             let stored = inner.store().insert_session(&info);
             if let Err(e) = stored {
                 let _ = opened.live.close().await;
@@ -207,6 +206,9 @@ impl SessionManager {
             let sess = inner.sess(&info.id)?;
             let mut live = sess.live.lock().await;
             inner.install(&sess, &mut live, opened);
+            if !shell_read {
+                inner.no_shell_env(&info.id, None);
+            }
         }
         let turn = match input {
             Some(input) => Some(inner.clone().start_turn(&info.id, input, false).await?.turn),

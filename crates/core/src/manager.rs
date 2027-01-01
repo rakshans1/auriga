@@ -748,6 +748,7 @@ impl SessionManager {
             if provider.as_str() == "claude" {
                 out.push("claude.permission_mode.v1".into());
                 out.push("claude.live_settings.v1".into());
+                out.push("claude.shell_env.v1".into());
             }
             if driver.clears_sessions() {
                 out.push(format!("{provider}.clear.v1"));
@@ -1188,7 +1189,46 @@ impl Inner {
             account,
             resume: info.native_id.clone(),
             env: self.child_env(&consumer, info.policy.allow_api_keys, &info.env),
+            from_shell: Vec::new(),
         })
+    }
+
+    /// The spec to start the CLI with. `false`: the session wants the variables of the user's shell,
+    /// and they could not be read. It can take seconds, so it comes before the proof that no other
+    /// process has the session, never between that and the start.
+    async fn start_spec(&self, info: &SessionInfo) -> Result<(SessionSpec, bool)> {
+        let mut spec = self.spec(info)?;
+        if !info.policy.claude_shell_env || info.provider.as_str() != "claude" {
+            return Ok((spec, true));
+        }
+        let shell = spec
+            .env
+            .get("SHELL")
+            .cloned()
+            .or_else(|| std::env::var("SHELL").ok())
+            .unwrap_or_else(|| "/bin/zsh".into());
+        let (cwd, mut base) = (spec.cwd.clone(), spec.env.clone());
+        base.remove("CLAUDE_CODE_ENTRYPOINT");
+        let read = tokio::task::spawn_blocking(move || {
+            env::shell_exports(&shell, &cwd, &base, Duration::from_secs(10))
+        })
+        .await
+        .ok()
+        .flatten();
+        let found = read.is_some();
+        spec.from_shell = env::add_shell_exports(&mut spec.env, read.unwrap_or_default());
+        Ok((spec, found))
+    }
+
+    fn no_shell_env(&self, id: &SessionId, turn: Option<&TurnId>) {
+        self.notice(
+            id,
+            turn,
+            NoticeLevel::Warning,
+            "shell_env_missing",
+            "Your shell did not start in time, so Claude runs without the variables it exports."
+                .into(),
+        );
     }
 
     async fn ensure_live(
@@ -1223,8 +1263,11 @@ impl Inner {
             self.install(sess, &mut live, opened);
             return Ok(());
         }
+        let (mut spec, shell_read) = self.start_spec(&info).await.map_err(internal)?;
         self.sole_owner(&info).await?;
-        let mut spec = self.spec(&info).map_err(internal)?;
+        if !shell_read {
+            self.no_shell_env(&info.id, Some(turn));
+        }
         let opened = match driver.open(spec.clone()).await {
             Ok(o) => o,
             Err(f) if f.class == FailureClass::ResumeLost && !info.continued => {

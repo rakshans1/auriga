@@ -194,9 +194,15 @@ The session state has five possible values.
   model shows only then. `bypassPermissions` is refused unless the session has it or had it before
   (`claude_bypass_available`, which a client may also give at `session.create`), as in Claude's own UI. Who may ask for a freer mode is the client's rule, not auriga's.
 - `allow_dirs` → `--add-dir`. `network: false` → `--disallowedTools WebFetch WebSearch`.
+- `claude_shell_env: true` (Claude only, `claude.shell_env.v1`): each start of the CLI also gets what the user's interactive login
+  shell exports in the session's `cwd`, as in a terminal. The shell only adds variables. `ANTHROPIC_*` and `CLAUDE*` stay out, since they
+  choose the account or the endpoint. They are read anew for each start and are never stored, logged or sent to a client: in the text of a
+  failure, which can quote what the CLI printed, the variable's name stands for its value. When the shell fails or takes longer than 10 s,
+  Claude starts without them and a `shell_env_missing` notice says so. Variables that a tool sets at the prompt, such as direnv, are not
+  among them. What the start files leave running stays, one set per start, as with a new terminal.
 - `allow_api_keys: false` (default) strips `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, `XAI_API_KEY`, … and any `*_API_KEY` from the CLI's environment, so it runs on the
-  subscription. `providers.probe` reports `api_key_source` so a UI can say when a key is in use.
+  subscription. With `claude_shell_env` the keys the shell exports come back, except Claude's own. `providers.probe` reports `api_key_source` so a UI can say when a key is in use.
 - Requests answered by policy still appear (as `item.completed` with `answered_by: "policy"`) for the audit log.
 
 ## Events

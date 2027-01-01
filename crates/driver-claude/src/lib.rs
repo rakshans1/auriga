@@ -154,6 +154,7 @@ async fn start(
     args: &[String],
     cwd: &Path,
     env: &std::collections::BTreeMap<String, String>,
+    from_shell: &[String],
 ) -> Result<
     (
         process::Proc,
@@ -163,7 +164,7 @@ async fn start(
     ),
     Failure,
 > {
-    let (proc, mut raw) = process::spawn(bin, args, cwd, env)?;
+    let (proc, mut raw) = process::spawn(bin, args, cwd, env, from_shell)?;
     let init = proc.control(json!({ "subtype": "initialize", "hooks": null }));
     let (resp, buffered) = await_initialize(init, &mut raw, || proc.stderr_tail()).await?;
     Ok((proc, raw, resp, buffered))
@@ -278,7 +279,7 @@ impl Driver for ClaudeDriver {
         let mut args = base_args();
         args.extend(["--permission-mode".into(), "default".into()]);
         let cwd = std::env::temp_dir();
-        let (mut proc, _raw, resp, _) = start(&bin, &args, &cwd, &env).await?;
+        let (mut proc, _raw, resp, _) = start(&bin, &args, &cwd, &env, &[]).await?;
         proc.shutdown().await;
         Ok(probe_from_initialize(&resp, spec.account.id))
     }
@@ -313,7 +314,8 @@ impl Driver for ClaudeDriver {
         account_env(&spec.account, &mut env);
         let bin = self.resolve(env.get("PATH").map(String::as_str).unwrap_or_default())?;
         let args = session_args(&spec);
-        let (proc, mut raw, _resp, buffered) = start(&bin, &args, &spec.cwd, &env).await?;
+        let (proc, mut raw, _resp, buffered) =
+            start(&bin, &args, &spec.cwd, &env, &spec.from_shell).await?;
 
         let mapper = Arc::new(Mutex::new(Mapper::resuming(spec.resume.clone())));
         let perms: Arc<Mutex<HashMap<String, PendingPermission>>> = Arc::default();

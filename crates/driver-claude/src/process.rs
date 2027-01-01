@@ -20,6 +20,9 @@ type Pending = Arc<Mutex<Option<HashMap<String, ControlReply>>>>;
 
 const STDERR_TAIL: usize = 4096;
 
+/// A shorter value is no key, and would be found in any text.
+const SECRET_LEN: usize = 8;
+
 pub(crate) struct Proc {
     stdin: Option<mpsc::UnboundedSender<String>>,
     pending: Pending,
@@ -34,6 +37,7 @@ pub(crate) fn spawn(
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
+    from_shell: &[String],
 ) -> Result<(Proc, mpsc::UnboundedReceiver<Value>), Failure> {
     let mut child = Command::new(bin)
         .args(args)
@@ -70,6 +74,14 @@ pub(crate) fn spawn(
         // Dropping stdin closes it: claude exits after the current turn.
     });
 
+    // What claude prints there becomes the text of a failure, which is stored and sent.
+    let mut secrets: Vec<(String, String)> = from_shell
+        .iter()
+        .filter_map(|name| Some((env.get(name)?.clone(), format!("${name}"))))
+        .filter(|(value, _)| value.len() >= SECRET_LEN)
+        .collect();
+    // One value can hold another.
+    secrets.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
     let stderr = Arc::new(Mutex::new(String::new()));
     let tail = stderr.clone();
     tokio::spawn(async move {
@@ -80,6 +92,12 @@ pub(crate) fn spawn(
             }
             let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
             t.push_str(&String::from_utf8_lossy(&buf[..n]));
+            // The whole text, since a value can arrive in two parts.
+            for (value, name) in &secrets {
+                if t.contains(value) {
+                    *t = t.replace(value, name);
+                }
+            }
             if t.len() > STDERR_TAIL * 2 {
                 let mut cut = t.len() - STDERR_TAIL;
                 while !t.is_char_boundary(cut) {
@@ -275,6 +293,7 @@ mod tests {
             &["-c".into(), "exit 0".into()],
             &std::env::temp_dir(),
             &BTreeMap::new(),
+            &[],
         )
         .unwrap();
         assert!(stdout.recv().await.is_none());
@@ -288,5 +307,42 @@ mod tests {
         })
         .await;
         assert_eq!(result.unwrap_err().class, FailureClass::Crashed);
+    }
+
+    #[tokio::test]
+    async fn a_failure_names_the_shells_variables_without_their_values() {
+        let env = BTreeMap::from([
+            ("SEEDS_KEY".to_owned(), "seeds-secret".to_owned()),
+            (
+                "SEEDS_URL".to_owned(),
+                "https://u:seeds-secret@example.com".to_owned(),
+            ),
+            ("SHORT".to_owned(), "1".to_owned()),
+            ("OWN".to_owned(), "not-from-the-shell".to_owned()),
+        ]);
+        let (proc, mut stdout) = spawn(
+            Path::new("/bin/sh"),
+            &[
+                "-c".into(),
+                "printf '1 %s %s seeds-' $SEEDS_URL $OWN >&2; sleep 0.2; printf 'secret end' >&2"
+                    .into(),
+            ],
+            &std::env::temp_dir(),
+            &env,
+            &["SEEDS_KEY".into(), "SEEDS_URL".into(), "SHORT".into()],
+        )
+        .unwrap();
+        assert!(stdout.recv().await.is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !proc.stderr_tail().ends_with("end") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            proc.stderr_tail(),
+            "1 $SEEDS_URL not-from-the-shell $SEEDS_KEY end"
+        );
     }
 }

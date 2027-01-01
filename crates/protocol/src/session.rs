@@ -173,6 +173,11 @@ pub struct Policy {
     /// removed so the CLI uses the user's subscription sign-in.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_api_keys: bool,
+    /// Claude only. Each start of the CLI also gets what the user's interactive login shell exports in
+    /// `cwd`, as in a terminal: API keys for the commands it runs, too. The shell only adds. Variables
+    /// that choose Claude's account or endpoint stay out. Read anew each time, never stored or logged.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub claude_shell_env: bool,
 }
 
 impl Default for Policy {
@@ -185,6 +190,7 @@ impl Default for Policy {
             claude_permission_mode: None,
             claude_bypass_available: false,
             allow_api_keys: false,
+            claude_shell_env: false,
         }
     }
 }

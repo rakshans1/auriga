@@ -112,6 +112,146 @@ async fn continues_the_same_native_session_across_a_restart_and_releases_it() {
     assert_ne!(next.session.id, s.id);
 }
 
+/// A session that asks for it gets what the user's shell exports in its folder, at each start anew, and
+/// neither the database nor an event ever holds a value.
+#[tokio::test]
+async fn the_shells_variables_reach_claude_and_are_never_stored() {
+    use std::os::unix::fs::PermissionsExt;
+    const NATIVE: &str = "11111111-2222-4333-8444-0000000000e1";
+    let dir = tempfile::tempdir().unwrap();
+    let shell = dir.path().join("shell");
+    let write = |value: &str| {
+        let text = format!(
+            "#!/bin/sh\necho hello\nexport SEEDS_API_KEY={value} ANTHROPIC_API_KEY=pays HOME=/elsewhere\neval \"$2\"\n"
+        );
+        std::fs::write(&shell, text).unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let (shell_path, log) = (
+        shell.display().to_string(),
+        dir.path().join("env").display().to_string(),
+    );
+    let env = [
+        ("SHELL", shell_path.as_str()),
+        ("FAKE_CLAUDE_ENV_LOG", log.as_str()),
+    ];
+    let seen = || std::fs::read_to_string(dir.path().join("env")).unwrap();
+
+    write("first-secret");
+    let m = manager(dir.path(), &env, LONG).await;
+    assert!(m.capabilities().iter().any(|c| c == "claude.shell_env.v1"));
+    // Without the wish nothing changes.
+    let plain = m
+        .create_session(params(dir.path(), NATIVE))
+        .await
+        .unwrap()
+        .session;
+    assert!(!seen().contains("SEEDS_API_KEY"));
+    m.close_session(&plain.id).await.unwrap();
+
+    let mut p = params(dir.path(), NATIVE);
+    p.policy.claude_shell_env = true;
+    let s = m.create_session(p).await.unwrap().session;
+    let home = format!("HOME={}\n", dir.path().display());
+    assert!(seen().contains("SEEDS_API_KEY=first-secret") && seen().contains(&home));
+    assert!(
+        !seen().contains("ANTHROPIC_API_KEY"),
+        "it would change who pays"
+    );
+    m.shutdown().await;
+    drop(m);
+
+    // A later start reads the shell again.
+    write("second-secret");
+    let m = manager(dir.path(), &env, LONG).await;
+    let mut rx = events(&m, &s.id);
+    m.start_turn(&s.id, Input::text("two")).await.unwrap();
+    until(&mut rx, terminal).await;
+    assert!(seen().contains("SEEDS_API_KEY=second-secret"));
+    m.shutdown().await;
+    drop(m);
+
+    for entry in std::fs::read_dir(dir.path().join("data")).unwrap() {
+        let file = entry.unwrap().path();
+        if let Ok(bytes) = std::fs::read(&file) {
+            for secret in ["first-secret", "second-secret"] {
+                let found = bytes.windows(secret.len()).any(|w| w == secret.as_bytes());
+                assert!(!found, "{} holds {secret}", file.display());
+            }
+        }
+    }
+}
+
+/// The shell can take seconds. Whoever opens the session meanwhile has it: nothing starts beside it.
+#[tokio::test]
+async fn the_shell_is_read_before_the_owner_is_looked_for() {
+    use std::os::unix::fs::PermissionsExt;
+    const ID: &str = "11111111-2222-4333-8444-0000000000e3";
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, started) = (dir.path().join("shell"), dir.path().join("started"));
+    let text = format!(
+        "#!/bin/sh\ntouch '{}'\nsleep 1\nexport SEEDS=1\neval \"$2\"\n",
+        started.display()
+    );
+    std::fs::write(&shell, text).unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shell = shell.display().to_string();
+    let env = [("SHELL", shell.as_str())];
+    let foreign = async || {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::remove_file(&started).unwrap();
+        tokio::process::Command::new("/bin/sh")
+            .args(["-c", "read _; :", "claude", "--resume", ID])
+            .stdin(std::process::Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+    let taken = |e: CoreError| e.to_string().contains("still has this session open");
+    let argv = dir.path().join("argv");
+
+    // A new session.
+    let m = manager(dir.path(), &env, LONG).await;
+    let mut p = params(dir.path(), ID);
+    p.policy.claude_shell_env = true;
+    let (refused, mut other) = tokio::join!(m.create_session(p.clone()), foreign());
+    assert!(taken(refused.unwrap_err()) && !argv.exists());
+    other.kill().await.unwrap();
+    let s = m.create_session(p).await.unwrap().session;
+    m.shutdown().await;
+    drop(m);
+
+    // One that gets its process again.
+    std::fs::remove_file(&argv).unwrap();
+    std::fs::remove_file(&started).unwrap();
+    let m = manager(dir.path(), &env, LONG).await;
+    let (refused, mut other) = tokio::join!(m.start_turn(&s.id, Input::text("one")), foreign());
+    assert!(taken(refused.unwrap_err()) && !argv.exists());
+    other.kill().await.unwrap();
+}
+
+/// A shell that fails is said, and Claude runs all the same.
+#[tokio::test]
+async fn a_shell_that_fails_is_said() {
+    const NATIVE: &str = "11111111-2222-4333-8444-0000000000e2";
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path(), &[("SHELL", "/usr/bin/false")], LONG).await;
+    let mut p = params(dir.path(), NATIVE);
+    p.policy.claude_shell_env = true;
+    let s = m.create_session(p).await.unwrap().session;
+    let mut rx = events(&m, &s.id);
+    until(
+        &mut rx,
+        |b| matches!(b, EventBody::SessionNotice { code, .. } if code == "shell_env_missing"),
+    )
+    .await;
+    m.start_turn(&s.id, Input::text("one")).await.unwrap();
+    until(&mut rx, terminal).await;
+}
+
 /// The mode the session had before it moved is an explicit setting: it reaches the CLI unchanged, auriga
 /// asks nothing of its own and answers nothing, and a restarted daemon still knows it.
 #[tokio::test]

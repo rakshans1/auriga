@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use tokio::sync::mpsc;
 
 /// Everything a driver needs to start or resume one session.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionSpec {
     pub session: SessionId,
     pub cwd: PathBuf,
@@ -26,6 +26,24 @@ pub struct SessionSpec {
     pub resume: Option<String>,
     /// The full child environment (PATH, keys stripped, entrypoint set).
     pub env: BTreeMap<String, String>,
+    /// The names in `env` that the user's shell added. Their values are never stored or sent.
+    pub from_shell: Vec<String>,
+}
+
+/// Without the values of the environment: it can hold the user's keys.
+impl std::fmt::Debug for SessionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSpec")
+            .field("session", &self.session)
+            .field("cwd", &self.cwd)
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .field("policy", &self.policy)
+            .field("account", &self.account)
+            .field("resume", &self.resume)
+            .field("env", &self.env.keys())
+            .finish()
+    }
 }
 
 /// Everything a driver needs to probe an account.
