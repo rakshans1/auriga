@@ -312,7 +312,11 @@ impl Driver for ClaudeDriver {
     async fn open(&self, spec: SessionSpec) -> Result<Opened, Failure> {
         let mut env = spec.env.clone();
         account_env(&spec.account, &mut env);
-        let bin = self.resolve(env.get("PATH").map(String::as_str).unwrap_or_default())?;
+        let path = spec
+            .cli_path
+            .as_deref()
+            .or(env.get("PATH").map(String::as_str));
+        let bin = self.resolve(path.unwrap_or_default())?;
         let args = session_args(&spec);
         let (proc, mut raw, _resp, buffered) =
             start(&bin, &args, &spec.cwd, &env, &spec.from_shell).await?;

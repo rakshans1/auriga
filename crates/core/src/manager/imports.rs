@@ -155,6 +155,7 @@ impl SessionManager {
             return Ok(SessionCreateResult {
                 session: self.inner.info(&session)?,
                 turn: None,
+                missing: Vec::new(),
             });
         }
         Err(CoreError::InvalidState(

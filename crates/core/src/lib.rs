@@ -2,6 +2,7 @@
 //! implements, approval [`policy`], and the child-process [`env`].
 
 pub mod clock;
+pub mod direnv;
 pub mod driver;
 pub mod env;
 pub mod error;

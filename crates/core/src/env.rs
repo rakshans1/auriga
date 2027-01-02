@@ -8,7 +8,7 @@
 //! - Variables a parent Claude Code session sets for its own children are removed.
 //! - A Claude session can ask for what the user's interactive shell exports (`Policy::claude_shell_env`).
 //!   It is read again for every start ([`shell_exports`]), only ever added ([`add_shell_exports`]), and
-//!   never stored or logged.
+//!   never stored or logged. What direnv sets in the folder comes on top ([`crate::direnv`]).
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -169,13 +169,7 @@ pub fn shell_exports(
     });
     let vars = rx.recv_timeout(timeout).ok();
     if vars.is_none() {
-        // With everything the start files began: they are one process group.
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stderr(Stdio::null())
-            .status();
-        let _ = child.kill();
-        let _ = child.wait();
+        crate::direnv::end_group(&mut child);
         return None;
     }
     // Nobody waits for what the shell does when it ends.
@@ -205,7 +199,7 @@ fn parse_exports(out: &[u8]) -> Option<BTreeMap<String, String>> {
 
 /// Whether a variable of the shell stays out of a Claude session: it is about the shell or its
 /// terminal, or it decides which account and endpoint Claude uses, which the session says itself.
-fn stays_in_shell(name: &str) -> bool {
+pub(crate) fn stays_in_shell(name: &str) -> bool {
     const SHELLS_OWN: &[&str] = &[
         "_",
         "SHLVL",
@@ -232,13 +226,26 @@ fn stays_in_shell(name: &str) -> bool {
             .any(|p| name.starts_with(p))
 }
 
-/// Add the shell's variables to a Claude session's environment. What is there already stays.
-/// Returns the names of those it added.
+/// Add the shell's variables to a Claude session's environment. What is there already stays, except
+/// `PATH`: the start files add to the one they got, so theirs is a terminal's. Folders that they
+/// dropped come last. Returns the names of those it added, without `PATH`.
 pub fn add_shell_exports(
     env: &mut BTreeMap<String, String>,
     shell: BTreeMap<String, String>,
 ) -> Vec<String> {
     let mut added = Vec::new();
+    if let Some(theirs) = shell.get("PATH").filter(|p| !p.is_empty()) {
+        let own = env.get("PATH").map(String::as_str).unwrap_or_default();
+        // An empty one would mean the folder that a command runs in.
+        let mut folders: Vec<&str> = theirs.split(':').filter(|f| !f.is_empty()).collect();
+        for folder in own.split(':').filter(|f| !f.is_empty()) {
+            if !folders.contains(&folder) {
+                folders.push(folder);
+            }
+        }
+        let path = folders.join(":");
+        env.insert("PATH".into(), path);
+    }
     for (k, v) in shell {
         if !stays_in_shell(&k) && !env.contains_key(&k) {
             added.push(k.clone());
@@ -277,29 +284,42 @@ fn is_executable(p: &Path) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A program of a test's own. Another process writes it: a file that this one had open can be in the
+    /// hands of a child that another test is just starting, and then it does not run ("text file busy").
+    pub(crate) fn program(file: &Path, text: &str) {
+        let wrote = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+                "sh",
+            ])
+            .arg(file)
+            .arg(text)
+            .status();
+        assert!(wrote.unwrap().success());
+    }
 
     /// A stand-in for the user's shell: start files that print, export, and then the command.
     fn fake_shell(dir: &Path, start: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let file = dir.join("shell");
-        std::fs::write(&file, format!("#!/bin/sh\n{start}\neval \"$2\"\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+        program(&file, &format!("{start}\neval \"$2\""));
         file.display().to_string()
     }
 
     #[test]
-    fn the_shell_adds_its_exports_and_changes_nothing() {
+    fn the_shell_adds_its_exports_and_changes_only_path() {
         let dir = tempfile::tempdir().unwrap();
         let shell = fake_shell(
             dir.path(),
-            "echo 'Welcome'; export SEEDS_API_KEY='a=b\nc'; export HOME=/elsewhere HERE=\"$(pwd -P)\" PATH=/odd:/usr/bin:/bin\n\
+            "echo 'Welcome'; export SEEDS_API_KEY='a=b\nc'; export HOME=/elsewhere HERE=\"$(pwd -P)\" PATH=/odd::/usr/bin:/bin:\n\
              export ANTHROPIC_API_KEY=pays ANTHROPIC_BASE_URL=x CLAUDE_CODE_USE_BEDROCK=1 TERM=dumb TERM_PROGRAM=x SHLVL=9 BIG=$(printf '%0100000d' 1)",
         );
         let mut env = BTreeMap::from([
             ("HOME".to_owned(), "/h".to_owned()),
-            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("PATH".to_owned(), "/given:/usr/bin:/bin".to_owned()),
         ]);
         let got = shell_exports(&shell, dir.path(), &env, Duration::from_secs(10)).unwrap();
         let added = add_shell_exports(&mut env, got);
@@ -310,7 +330,7 @@ mod tests {
         assert_eq!(env["HERE"], here.display().to_string());
         assert_eq!(
             (env["HOME"].as_str(), env["PATH"].as_str()),
-            ("/h", "/usr/bin:/bin")
+            ("/h", "/odd:/usr/bin:/bin:/given")
         );
         for out in [
             "ANTHROPIC_API_KEY",

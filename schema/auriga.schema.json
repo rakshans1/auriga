@@ -1941,7 +1941,7 @@
           "description": "Claude only. Run in exactly this mode of Claude's own, in place of `mode`: auriga adds no\n`always_ask` defaults and answers nothing by itself. Claude's modes, its allow, ask and deny\nrules and its hooks decide what is asked, and whatever it asks waits for a person."
         },
         "claude_shell_env": {
-          "description": "Claude only. Each start of the CLI also gets what the user's interactive login shell exports in\n`cwd`, as in a terminal: API keys for the commands it runs, too. The shell only adds. Variables\nthat choose Claude's account or endpoint stay out. Read anew each time, never stored or logged.",
+          "description": "Claude only. Each start of the CLI also gets what the user's interactive login shell exports in\n`cwd`, as in a terminal: API keys for the commands it runs, too. The shell only adds, to `PATH` too. Variables\nthat choose Claude's account or endpoint stay out. What direnv sets there comes on top. Read anew each time, never stored or logged.",
           "type": "boolean"
         },
         "mode": {
@@ -2618,6 +2618,13 @@
     },
     "SessionCreateResult": {
       "properties": {
+        "missing": {
+          "description": "With `policy.claude_shell_env`: the codes of the notices about what this start had to do without.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "session": {
           "$ref": "#/$defs/SessionInfo"
         },

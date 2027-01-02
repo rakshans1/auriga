@@ -182,6 +182,180 @@ async fn the_shells_variables_reach_claude_and_are_never_stored() {
     }
 }
 
+/// A program of the test's own: the shell, or a stand-in for direnv. Another process writes it, since a
+/// child that another test starts could still hold a file that this one wrote, and then it does not run.
+fn program(file: &Path, text: &str) {
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let wrote = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 700 \"$1\"",
+            "sh",
+        ])
+        .arg(file)
+        .arg(text)
+        .status();
+    assert!(wrote.unwrap().success());
+}
+
+/// A session in `dir/name`, which has an `.envrc`, that finds direnv in `dir/bin`.
+fn with_direnv(dir: &Path, name: &str, native: &str) -> SessionCreateParams {
+    let cwd = dir.join(name);
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join(".envrc"), "PATH_add bin\n").unwrap();
+    serde_json::from_value(serde_json::json!({
+        "provider": "claude", "cwd": cwd, "resume": native,
+        "env": { "PATH": format!("{}:/usr/bin:/bin", dir.join("bin").display()) },
+        "policy": { "claude_shell_env": true },
+    }))
+    .unwrap()
+}
+
+/// direnv comes after the shell, as in a terminal. What it says is never stored, and when it is not
+/// allowed any more the session hears it, once.
+#[tokio::test]
+async fn direnvs_variables_reach_claude_and_are_never_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let (shell, direnv) = (dir.path().join("shell"), dir.path().join("bin/direnv"));
+    // The session's own folders hold another direnv. The shell finds the right one first.
+    program(&dir.path().join("other/direnv"), "exit 1");
+    program(
+        &shell,
+        &format!(
+            "export TOOL=shells ONLY_SHELL=1 PATH=\"{}:$PATH\"\neval \"$2\"",
+            dir.path().join("bin").display()
+        ),
+    );
+    program(
+        &direnv,
+        r#"echo 'export TOOL=seeds-secret' >&2
+printf '{"PATH":"%s/bin:%s","TOOL":"seeds-secret","DIRENV_DIFF":"seeds-secret"}' "$PWD" "$PATH""#,
+    );
+    let (shell, log) = (
+        shell.display().to_string(),
+        dir.path().join("env").display().to_string(),
+    );
+    let env = [
+        ("SHELL", shell.as_str()),
+        ("FAKE_CLAUDE_ENV_LOG", log.as_str()),
+    ];
+    let seen = || std::fs::read_to_string(dir.path().join("env")).unwrap();
+    let m = manager(dir.path(), &env, LONG).await;
+    assert!(m.capabilities().iter().any(|c| c == "claude.direnv.v1"));
+    let mut p = with_direnv(dir.path(), "garden", "11111111-2222-4333-8444-0000000000f1");
+    let other = dir.path().join("other").display().to_string();
+    p.env
+        .insert("PATH".into(), format!("{other}:/usr/bin:/bin"));
+    let made = m.create_session(p).await.unwrap();
+    assert!(made.missing.is_empty());
+    let path = format!("\nPATH={}/bin:", dir.path().join("garden").display());
+    assert!(
+        format!("\n{}", seen()).contains(&path),
+        "the folder's tools come first"
+    );
+    assert!(seen().contains("TOOL=seeds-secret") && seen().contains("ONLY_SHELL=1"));
+    m.shutdown().await;
+    drop(m);
+
+    // The file changed: direnv loads nothing until the user allows it again.
+    program(
+        &direnv,
+        "echo 'seeds-secret: .envrc is blocked' >&2; exit 1",
+    );
+    let refused = |b: &EventBody| matches!(b, EventBody::SessionNotice { code, .. } if code == "direnv_not_allowed");
+    let m = manager(dir.path(), &env, LONG).await;
+    let mut rx = events(&m, &made.session.id);
+    m.start_turn(&made.session.id, Input::text("two"))
+        .await
+        .unwrap();
+    // It stands there before anything that Claude does with the message.
+    let first = until(&mut rx, |b| {
+        refused(b) || format!("{b:?}").starts_with("Item")
+    })
+    .await;
+    assert!(refused(&first.body), "{:?}", first.body);
+    until(&mut rx, terminal).await;
+    assert!(seen().contains("TOOL=shells") && !seen().contains("seeds-secret"));
+    m.shutdown().await;
+    drop(m);
+
+    for entry in std::fs::read_dir(dir.path().join("data")).unwrap() {
+        let file = entry.unwrap().path();
+        if let Ok(bytes) = std::fs::read(&file) {
+            let found = bytes.windows(12).any(|w| w == b"seeds-secret");
+            assert!(!found, "{} holds a value", file.display());
+        }
+    }
+
+    // A client that opens a session learns it from the answer.
+    let m = manager(dir.path(), &env, LONG).await;
+    let p = with_direnv(dir.path(), "beds", "11111111-2222-4333-8444-0000000000f2");
+    let made = m.create_session(p).await.unwrap();
+    assert_eq!(made.missing, ["direnv_not_allowed"]);
+}
+
+/// The folder's tools can hold another claude. The one that runs is the session's all the same.
+#[tokio::test]
+async fn direnvs_path_does_not_choose_the_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    program(
+        &dir.path().join("bin/direnv"),
+        r#"printf '{"PATH":"%s/bin:%s"}' "$PWD" "$PATH""#,
+    );
+    let own = dir.path().join("bin/claude");
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_fake-claude"), &own).unwrap();
+    program(
+        &dir.path().join("garden/bin/claude"),
+        "touch \"$HOME/the-other-one\"; exit 1",
+    );
+    let log = dir.path().join("env").display().to_string();
+    let env = [("SHELL", "/bin/sh"), ("FAKE_CLAUDE_ENV_LOG", log.as_str())];
+    let cfg = config(dir.path(), &env, LONG);
+    let m = SessionManager::start(cfg, vec![Arc::new(ClaudeDriver::new())])
+        .await
+        .unwrap();
+    let p = with_direnv(dir.path(), "garden", "11111111-2222-4333-8444-0000000000f5");
+    assert!(m.create_session(p).await.unwrap().session.live);
+    let seen = std::fs::read_to_string(dir.path().join("env")).unwrap();
+    let first = dir.path().join("garden/bin").display().to_string();
+    assert!(seen.contains(&format!("PATH={first}:")) && !dir.path().join("the-other-one").exists());
+}
+
+/// A direnv that hangs holds up its own session, and no other.
+#[tokio::test]
+async fn a_direnv_that_hangs_holds_up_only_its_session() {
+    let dir = tempfile::tempdir().unwrap();
+    program(
+        &dir.path().join("bin/direnv"),
+        "case \"$PWD\" in */slow) sleep 31 ;; esac\nprintf '{\"TOOL\":\"rake\"}'",
+    );
+    let mut cfg = config(dir.path(), &[("SHELL", "/bin/sh")], LONG);
+    cfg.direnv_timeout = Duration::from_secs(3);
+    let driver = Arc::new(ClaudeDriver::with_bin(env!("CARGO_BIN_EXE_fake-claude")));
+    let m = SessionManager::start(cfg, vec![driver]).await.unwrap();
+    let start = std::time::Instant::now();
+    let timed = async |name: &str, native: &str| {
+        let made = m
+            .create_session(with_direnv(dir.path(), name, native))
+            .await
+            .unwrap();
+        (made, start.elapsed())
+    };
+    let (slow, quick) = tokio::join!(
+        timed("slow", "11111111-2222-4333-8444-0000000000f3"),
+        timed("quick", "11111111-2222-4333-8444-0000000000f4"),
+    );
+    assert!(
+        quick.0.missing.is_empty() && quick.1 < Duration::from_secs(3),
+        "{:?}",
+        quick.1
+    );
+    assert_eq!(slow.0.missing, ["direnv_timeout"]);
+    assert!(
+        slow.0.session.live && slow.1 >= Duration::from_secs(3) && slow.1 < Duration::from_secs(20)
+    );
+}
+
 /// The shell can take seconds. Whoever opens the session meanwhile has it: nothing starts beside it.
 #[tokio::test]
 async fn the_shell_is_read_before_the_owner_is_looked_for() {

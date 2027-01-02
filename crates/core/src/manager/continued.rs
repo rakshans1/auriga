@@ -179,7 +179,7 @@ impl SessionManager {
             None => None,
         };
         // Before the lock, which is one for all sessions.
-        let (spec, shell_read) = inner.start_spec(&info).await?;
+        let (spec, missing) = inner.start_spec(&info).await?;
         {
             let _one = inner.continuing.lock().await;
             if let Some(open) = inner.store().open_native(&info.provider, &native)? {
@@ -206,9 +206,7 @@ impl SessionManager {
             let sess = inner.sess(&info.id)?;
             let mut live = sess.live.lock().await;
             inner.install(&sess, &mut live, opened);
-            if !shell_read {
-                inner.no_shell_env(&info.id, None);
-            }
+            inner.say_missing(&sess, None, &missing);
         }
         let turn = match input {
             Some(input) => Some(inner.clone().start_turn(&info.id, input, false).await?.turn),
@@ -217,6 +215,7 @@ impl SessionManager {
         Ok(SessionCreateResult {
             session: inner.info(&info.id)?,
             turn,
+            missing: missing.iter().map(|m| m.0.to_owned()).collect(),
         })
     }
 }

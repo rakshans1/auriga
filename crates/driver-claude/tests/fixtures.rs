@@ -326,6 +326,7 @@ fn args_map_policy() {
         resume: Some("abc".into()),
         env: Default::default(),
         from_shell: Vec::new(),
+        cli_path: None,
     };
     let mut own = spec.clone();
     own.policy = Policy::with_mode(PolicyMode::Ask);

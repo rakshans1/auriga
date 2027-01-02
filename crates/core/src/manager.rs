@@ -11,6 +11,7 @@ mod imports;
 mod mode;
 mod strict;
 use crate::clock;
+use crate::direnv;
 use crate::driver::{Driver, DriverEvent, Live, ProbeSpec, SessionSpec, Setting};
 use crate::env::{self, EnvOptions};
 use crate::error::{CoreError, Result};
@@ -50,6 +51,8 @@ pub struct ManagerConfig {
     pub clear_timeout: Duration,
     /// How long a caller waits until the CLI confirms a changed setting.
     pub configure_timeout: Duration,
+    /// How long a start waits for direnv in the session's folder.
+    pub direnv_timeout: Duration,
     /// Soft cap on live processes: when reached, the least recently active idle process is
     /// stopped before a new one starts.
     pub max_live: usize,
@@ -68,6 +71,7 @@ impl ManagerConfig {
             interrupt_timeout: Duration::from_secs(10),
             clear_timeout: Duration::from_secs(30),
             configure_timeout: Duration::from_secs(10),
+            direnv_timeout: Duration::from_secs(30),
             max_live: 16,
             path: None,
             base_env: None,
@@ -98,6 +102,9 @@ struct Sess {
     live: AsyncMutex<Option<Box<dyn Live>>>,
     rt: Mutex<Rt>,
 }
+
+/// Code and text of the notice about it.
+type Missing = (&'static str, &'static str);
 
 #[derive(Default)]
 struct Rt {
@@ -134,6 +141,8 @@ struct Rt {
     going_back: Option<(String, ClaudePermissionMode)>,
     /// This process was told so before.
     went_back: bool,
+    /// What was last said about direnv here: the same is not said at every start.
+    direnv_said: Option<&'static str>,
 }
 
 impl Rt {
@@ -401,6 +410,7 @@ impl SessionManager {
         Ok(SessionCreateResult {
             session: inner.info(&info.id)?,
             turn,
+            missing: Vec::new(),
         })
     }
 
@@ -749,6 +759,7 @@ impl SessionManager {
                 out.push("claude.permission_mode.v1".into());
                 out.push("claude.live_settings.v1".into());
                 out.push("claude.shell_env.v1".into());
+                out.push("claude.direnv.v1".into());
             }
             if driver.clears_sessions() {
                 out.push(format!("{provider}.clear.v1"));
@@ -1190,16 +1201,17 @@ impl Inner {
             resume: info.native_id.clone(),
             env: self.child_env(&consumer, info.policy.allow_api_keys, &info.env),
             from_shell: Vec::new(),
+            cli_path: None,
         })
     }
 
-    /// The spec to start the CLI with. `false`: the session wants the variables of the user's shell,
-    /// and they could not be read. It can take seconds, so it comes before the proof that no other
-    /// process has the session, never between that and the start.
-    async fn start_spec(&self, info: &SessionInfo) -> Result<(SessionSpec, bool)> {
+    /// The spec to start the CLI with, and what the session has to do without: the variables of the user's
+    /// shell, or what direnv sets in its folder. It can take seconds, so it comes before the proof that
+    /// no other process has the session, never between that and the start. It holds up only this session.
+    async fn start_spec(&self, info: &SessionInfo) -> Result<(SessionSpec, Vec<Missing>)> {
         let mut spec = self.spec(info)?;
         if !info.policy.claude_shell_env || info.provider.as_str() != "claude" {
-            return Ok((spec, true));
+            return Ok((spec, Vec::new()));
         }
         let shell = spec
             .env
@@ -1207,28 +1219,49 @@ impl Inner {
             .cloned()
             .or_else(|| std::env::var("SHELL").ok())
             .unwrap_or_else(|| "/bin/zsh".into());
-        let (cwd, mut base) = (spec.cwd.clone(), spec.env.clone());
-        base.remove("CLAUDE_CODE_ENTRYPOINT");
-        let read = tokio::task::spawn_blocking(move || {
-            env::shell_exports(&shell, &cwd, &base, Duration::from_secs(10))
+        let (limit, own) = (self.cfg.direnv_timeout, info.env.clone());
+        tokio::task::spawn_blocking(move || {
+            let mut missing = Vec::new();
+            let mut base = spec.env.clone();
+            base.remove("CLAUDE_CODE_ENTRYPOINT");
+            let read = env::shell_exports(&shell, &spec.cwd, &base, Duration::from_secs(10));
+            if read.is_none() {
+                missing.push((
+                    "shell_env_missing",
+                    "Your shell did not start in time, so Claude runs without the variables it exports.",
+                ));
+            }
+            let read = read.unwrap_or_default();
+            spec.cli_path = spec.env.get("PATH").cloned();
+            spec.from_shell = env::add_shell_exports(&mut spec.env, read);
+            // The one that the user's shell finds first.
+            let path = spec.env.get("PATH").map(String::as_str);
+            let bin = direnv::find(path.unwrap_or_default());
+            if let Some(bin) = bin {
+                let mut base = spec.env.clone();
+                base.remove("CLAUDE_CODE_ENTRYPOINT");
+                let (how, changes) = direnv::load(&bin, &spec.cwd, &base, limit);
+                if how == direnv::Direnv::Loaded {
+                    spec.from_shell.extend(direnv::apply(&mut spec.env, &own, changes));
+                }
+                missing.extend(how.notice());
+            }
+            (spec, missing)
         })
         .await
-        .ok()
-        .flatten();
-        let found = read.is_some();
-        spec.from_shell = env::add_shell_exports(&mut spec.env, read.unwrap_or_default());
-        Ok((spec, found))
+        .map_err(|e| CoreError::InvalidState(format!("the session's environment: {e}")))
     }
 
-    fn no_shell_env(&self, id: &SessionId, turn: Option<&TurnId>) {
-        self.notice(
-            id,
-            turn,
-            NoticeLevel::Warning,
-            "shell_env_missing",
-            "Your shell did not start in time, so Claude runs without the variables it exports."
-                .into(),
-        );
+    /// Say what the session has to do without. About direnv not the same at every start.
+    fn say_missing(&self, sess: &Sess, turn: Option<&TurnId>, missing: &[Missing]) {
+        let about = |code: &str| code.starts_with("direnv_");
+        let now = missing.iter().map(|m| m.0).find(|code| about(code));
+        let before = std::mem::replace(&mut sess.rt().direnv_said, now);
+        for (code, text) in missing {
+            if !about(code) || before != now {
+                self.notice(&sess.id, turn, NoticeLevel::Warning, code, (*text).into());
+            }
+        }
     }
 
     async fn ensure_live(
@@ -1263,11 +1296,9 @@ impl Inner {
             self.install(sess, &mut live, opened);
             return Ok(());
         }
-        let (mut spec, shell_read) = self.start_spec(&info).await.map_err(internal)?;
+        let (mut spec, missing) = self.start_spec(&info).await.map_err(internal)?;
         self.sole_owner(&info).await?;
-        if !shell_read {
-            self.no_shell_env(&info.id, Some(turn));
-        }
+        self.say_missing(sess, Some(turn), &missing);
         let opened = match driver.open(spec.clone()).await {
             Ok(o) => o,
             Err(f) if f.class == FailureClass::ResumeLost && !info.continued => {

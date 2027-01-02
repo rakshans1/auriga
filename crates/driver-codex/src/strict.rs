@@ -452,6 +452,7 @@ mod tests {
             resume: None,
             env: Default::default(),
             from_shell: Vec::new(),
+            cli_path: None,
         };
         let check = StrictCheck {
             commitment: None,

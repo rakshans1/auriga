@@ -320,6 +320,7 @@ fn spec(mode: PolicyMode, network: bool) -> SessionSpec {
         resume: None,
         env: Default::default(),
         from_shell: Vec::new(),
+        cli_path: None,
     }
 }
 

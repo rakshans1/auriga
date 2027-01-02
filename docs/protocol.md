@@ -195,11 +195,18 @@ The session state has five possible values.
   (`claude_bypass_available`, which a client may also give at `session.create`), as in Claude's own UI. Who may ask for a freer mode is the client's rule, not auriga's.
 - `allow_dirs` → `--add-dir`. `network: false` → `--disallowedTools WebFetch WebSearch`.
 - `claude_shell_env: true` (Claude only, `claude.shell_env.v1`): each start of the CLI also gets what the user's interactive login
-  shell exports in the session's `cwd`, as in a terminal. The shell only adds variables. `ANTHROPIC_*` and `CLAUDE*` stay out, since they
+  shell exports in the session's `cwd`, as in a terminal. The shell only adds variables; its `PATH` counts, since the start files add to the session's, and folders they drop come last. `ANTHROPIC_*` and `CLAUDE*` stay out, since they
   choose the account or the endpoint. They are read anew for each start and are never stored, logged or sent to a client: in the text of a
   failure, which can quote what the CLI printed, the variable's name stands for its value. When the shell fails or takes longer than 10 s,
-  Claude starts without them and a `shell_env_missing` notice says so. Variables that a tool sets at the prompt, such as direnv, are not
-  among them. What the start files leave running stays, one set per start, as with a new terminal.
+  Claude starts without them and a `shell_env_missing` notice says so. What the
+  start files leave running stays, one set per start, as with a new terminal.
+  - direnv (`claude.direnv.v1`): with an `.envrc` at or above `cwd`, `direnv export json` runs there after the shell, and what it sets or takes
+    away counts, `PATH` too, as at a prompt. `ANTHROPIC_*`, `CLAUDE*` and `HOME` stay as the session has them, and so
+    does what the client gave in `env`, except `PATH`, `LANG` and `LC_*`. direnv itself decides whether the file
+    may run; auriga never allows one. What it prints is thrown away. It has 30 s, in which only this session waits; then it is ended with all it began.
+    Without its variables Claude starts all the same, and a notice says why: `direnv_not_allowed` (also after the file changed), `direnv_failed`,
+    `direnv_timeout`. The notice comes before the message goes to Claude. The CLI itself is looked for on the session's own `PATH`. The same one is not repeated at the next start. `missing` in the answer to `session.create` holds these codes, so that a
+    client can close the session again.
 - `allow_api_keys: false` (default) strips `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`,
   `GOOGLE_API_KEY`, `XAI_API_KEY`, … and any `*_API_KEY` from the CLI's environment, so it runs on the
   subscription. With `claude_shell_env` the keys the shell exports come back, except Claude's own. `providers.probe` reports `api_key_source` so a UI can say when a key is in use.
@@ -227,7 +234,7 @@ which a newer one stored such an event.
 | `session.state` | `state`, `limited?` | |
 | `session.native` | `native_id`, `model?` | The provider's session id is known, or changed (lost resume). |
 | `session.settings` | `model?`, `effort?`, `claude_permission_mode?` | One of them changed. Holds the current value of each. |
-| `session.notice` | `level` (`info`/`warning`/`error`), `code`, `message` | Codes: `resume_lost`, `idle_stopped`, `evicted`, `stopped`, `daemon_restarted`, `steered`, `api_retry`, `compacted`, `mode_set_back`, `mode_not_set`. |
+| `session.notice` | `level` (`info`/`warning`/`error`), `code`, `message` | Codes: `resume_lost`, `idle_stopped`, `evicted`, `stopped`, `daemon_restarted`, `steered`, `api_retry`, `compacted`, `mode_set_back`, `mode_not_set`, `shell_env_missing`, `direnv_not_allowed`, `direnv_failed`, `direnv_timeout`. |
 | `turn.started` | `input` | |
 | `item.started` | `item` | |
 | `item.delta` | `item_id`, `field` (`text` / `output`), `delta` | Append `delta` to the item's `text` (message, reasoning) or `output` (command, tool). |

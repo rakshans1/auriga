@@ -26,8 +26,11 @@ pub struct SessionSpec {
     pub resume: Option<String>,
     /// The full child environment (PATH, keys stripped, entrypoint set).
     pub env: BTreeMap<String, String>,
-    /// The names in `env` that the user's shell added. Their values are never stored or sent.
+    /// The names in `env` that the user's shell or direnv added. Their values are never stored or sent.
     pub from_shell: Vec<String>,
+    /// Where the CLI itself is looked for, when that is not `env`'s `PATH`: what the shell or direnv puts
+    /// first there can hold another one.
+    pub cli_path: Option<String>,
 }
 
 /// Without the values of the environment: it can hold the user's keys.

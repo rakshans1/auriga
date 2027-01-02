@@ -174,8 +174,8 @@ pub struct Policy {
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_api_keys: bool,
     /// Claude only. Each start of the CLI also gets what the user's interactive login shell exports in
-    /// `cwd`, as in a terminal: API keys for the commands it runs, too. The shell only adds. Variables
-    /// that choose Claude's account or endpoint stay out. Read anew each time, never stored or logged.
+    /// `cwd`, as in a terminal: API keys for the commands it runs, too. The shell only adds, to `PATH` too. Variables
+    /// that choose Claude's account or endpoint stay out. What direnv sets there comes on top. Read anew each time, never stored or logged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub claude_shell_env: bool,
 }

@@ -222,6 +222,7 @@ impl SessionManager {
         Ok(SessionCreateResult {
             session: inner.info(&info.id)?,
             turn: None,
+            missing: Vec::new(),
         })
     }
 }
